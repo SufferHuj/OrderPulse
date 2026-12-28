@@ -1,0 +1,24 @@
+## Build & IDE artifacts
+[Bb]in/
+[Oo]bj/
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+## Local environment
+.env
+.env.local
+
+## Test, Coverage & Reporting outputs
+TestResults/
+coverage*/
+allure-results*/
+allure-report/
+playwright-traces/
+NBomberReports/
+reports/
+
+## NOTE: packages.lock.json and wwwroot/lib/signalr.min.js are intentionally tracked!

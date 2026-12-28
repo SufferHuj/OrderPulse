@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\OrderPulse.QaFramework\OrderPulse.QaFramework.csproj" />
+    <ProjectReference Include="..\OrderPulse.TestHarness\OrderPulse.TestHarness.csproj" />
+  </ItemGroup>
+</Project>
