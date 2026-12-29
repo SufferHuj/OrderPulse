@@ -1,0 +1,40 @@
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
+WORKDIR /src
+
+COPY .editorconfig global.json Directory.Build.props Directory.Packages.props ./
+COPY protos/ ./protos/
+COPY src/OrderPulse.Fulfillment/OrderPulse.Fulfillment.csproj src/OrderPulse.Fulfillment/packages.lock.json ./src/OrderPulse.Fulfillment/
+COPY src/OrderPulse.Api/OrderPulse.Api.csproj src/OrderPulse.Api/packages.lock.json ./src/OrderPulse.Api/
+
+RUN dotnet restore src/OrderPulse.Api/OrderPulse.Api.csproj --locked-mode
+
+COPY src/OrderPulse.Fulfillment/ ./src/OrderPulse.Fulfillment/
+COPY src/OrderPulse.Api/ ./src/OrderPulse.Api/
+
+RUN dotnet publish src/OrderPulse.Api/OrderPulse.Api.csproj \
+    --configuration Release \
+    --no-restore \
+    --output /app/publish \
+    /p:UseAppHost=false
+
+FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS runtime
+WORKDIR /app
+
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV ASPNETCORE_HTTP_PORTS="" \
+    DOTNET_RUNNING_IN_CONTAINER=true
+
+COPY --from=build /app/publish ./
+
+USER $APP_UID
+
+EXPOSE 5000 5001
+
+HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=12 \
+    CMD curl -fsS http://127.0.0.1:5000/health || exit 1
+
+ENTRYPOINT ["dotnet", "OrderPulse.Api.dll"]

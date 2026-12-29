@@ -34,9 +34,12 @@ namespace OrderPulse.Api
     {
         public static WebApplication CreateApplication(
             string[] args,
-            Action<WebApplicationBuilder>? configureBuilder = null)
+            Action<WebApplicationBuilder>? configureBuilder = null,
+            WebApplicationOptions? webApplicationOptions = null)
         {
-            var builder = WebApplication.CreateBuilder(args);
+            var builder = webApplicationOptions is null
+                ? WebApplication.CreateBuilder(args)
+                : WebApplication.CreateBuilder(webApplicationOptions);
             configureBuilder?.Invoke(builder);
 
             var bindAnyIp = builder.Configuration.GetValue("OrderPulsePorts:BindAnyIp", true);

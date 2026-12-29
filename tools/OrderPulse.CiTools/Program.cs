@@ -182,9 +182,10 @@ public static partial class Program
             }
         }
 
+        var defaultPgPort = Environment.GetEnvironmentVariable("POSTGRES_PORT") ?? "5438";
         connString ??= Environment.GetEnvironmentVariable("TEST_DB_CONNECTION")
             ?? Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")
-            ?? "Host=127.0.0.1;Port=5432;Database=orderpulse;Username=orderpulse;Password=orderpulse_local_dev_pwd";
+            ?? $"Host=127.0.0.1;Port={defaultPgPort};Database=orderpulse;Username=orderpulse;Password=orderpulse_local_dev_pwd";
 
         await using var conn = new NpgsqlConnection(connString);
         await conn.OpenAsync();
@@ -421,6 +422,17 @@ public static partial class Program
                         filename.StartsWith("obj/", StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
+                    }
+
+                    var prefixMarker = $"/{targetAssembly}/";
+                    var markerIdx = filename.IndexOf(prefixMarker, StringComparison.OrdinalIgnoreCase);
+                    if (markerIdx >= 0)
+                    {
+                        filename = filename[(markerIdx + prefixMarker.Length)..];
+                    }
+                    else if (filename.StartsWith($"{targetAssembly}/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        filename = filename[(targetAssembly.Length + 1)..];
                     }
 
                     foreach (var line in cls.Elements("lines").Elements("line"))

@@ -32,8 +32,8 @@ public sealed record DbOutboxSnapshot(
     string EventType,
     string RoutingKey,
     Guid AggregateId,
-    DateTimeOffset CreatedAt,
-    DateTimeOffset? PublishedAt,
+    DateTime CreatedAt,
+    DateTime? PublishedAt,
     int RetryCount,
     string? LastError);
 

@@ -19,7 +19,6 @@ public sealed record CapturedWebhook(
 public sealed class WebhookMockServer : IDisposable
 {
     public const string WebhookPath = "/webhooks/orderpulse";
-    private const string DefaultScenarioState = "Started";
 
     private readonly WireMockServer _server;
     private readonly SecretMasker _masker;
@@ -76,8 +75,8 @@ public sealed class WebhookMockServer : IDisposable
                 .WithPath(WebhookPath)
                 .UsingPost()
                 .WithHeader("X-OrderPulse-Event", eventName))
+            .AtPriority(1)
             .InScenario(scenarioName)
-            .WhenStateIs(DefaultScenarioState)
             .WillSetStateTo("Recovered")
             .RespondWith(Response.Create()
                 .WithStatusCode(503)
@@ -88,6 +87,7 @@ public sealed class WebhookMockServer : IDisposable
                 .WithPath(WebhookPath)
                 .UsingPost()
                 .WithHeader("X-OrderPulse-Event", eventName))
+            .AtPriority(1)
             .InScenario(scenarioName)
             .WhenStateIs("Recovered")
             .RespondWith(Response.Create()

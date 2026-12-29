@@ -1,0 +1,28 @@
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
+WORKDIR /src
+
+COPY .editorconfig global.json Directory.Build.props Directory.Packages.props ./
+COPY src/OrderPulse.Fulfillment/OrderPulse.Fulfillment.csproj src/OrderPulse.Fulfillment/packages.lock.json ./src/OrderPulse.Fulfillment/
+COPY src/OrderPulse.Worker/OrderPulse.Worker.csproj src/OrderPulse.Worker/packages.lock.json ./src/OrderPulse.Worker/
+
+RUN dotnet restore src/OrderPulse.Worker/OrderPulse.Worker.csproj --locked-mode
+
+COPY src/OrderPulse.Fulfillment/ ./src/OrderPulse.Fulfillment/
+COPY src/OrderPulse.Worker/ ./src/OrderPulse.Worker/
+
+RUN dotnet publish src/OrderPulse.Worker/OrderPulse.Worker.csproj \
+    --configuration Release \
+    --no-restore \
+    --output /app/publish \
+    /p:UseAppHost=false
+
+FROM mcr.microsoft.com/dotnet/runtime:8.0 AS runtime
+WORKDIR /app
+
+ENV DOTNET_RUNNING_IN_CONTAINER=true
+
+COPY --from=build /app/publish ./
+
+USER $APP_UID
+
+ENTRYPOINT ["dotnet", "OrderPulse.Worker.dll"]

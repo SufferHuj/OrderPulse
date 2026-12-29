@@ -1,0 +1,14 @@
+**/.git
+**/.vs
+**/.idea
+**/bin
+**/obj
+**/TestResults
+**/allure-results*
+**/allure-report
+**/playwright-traces
+**/NBomberReports
+.env
+.env.*
+!.env.example
+*.md
