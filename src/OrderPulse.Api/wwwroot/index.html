@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OrderPulse — Storefront &amp; Fulfillment Console</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="pulse-dot"></span>
+      <strong>OrderPulse</strong>
+      <span class="subtitle">Event-Driven Orders &amp; Inventory</span>
+    </div>
+    <div id="user-bar" class="user-bar" hidden>
+      <span id="realtime-indicator" class="badge badge-neutral" data-testid="realtime-status">Offline</span>
+      <span id="current-user-info" class="user-pill" data-testid="current-user-badge"></span>
+      <button id="logout-btn" type="button" class="btn btn-secondary" data-testid="logout-button">Logout</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Auth View -->
+    <section id="auth-section" class="card auth-card" data-testid="auth-section">
+      <div class="tabs">
+        <button id="tab-login" type="button" class="tab active" data-testid="login-tab">Sign In</button>
+        <button id="tab-register" type="button" class="tab" data-testid="register-tab">Create Account</button>
+      </div>
+
+      <form id="auth-form" novalidate>
+        <div class="field">
+          <label for="email-input">Email</label>
+          <input id="email-input" type="email" autocomplete="username" required placeholder="customer@orderpulse.local" data-testid="email-input" />
+        </div>
+        <div class="field">
+          <label for="password-input">Password</label>
+          <input id="password-input" type="password" autocomplete="current-password" required placeholder="Minimum 8 characters" data-testid="password-input" />
+        </div>
+        <div id="auth-error" class="alert alert-error" role="alert" data-testid="auth-error" hidden></div>
+        <button id="login-submit" type="submit" class="btn btn-primary btn-block" data-testid="login-submit">Sign In</button>
+      </form>
+    </section>
+
+    <!-- Authenticated Workspace -->
+    <div id="workspace-section" class="workspace-grid" hidden>
+      <div id="global-feedback" class="alert" data-testid="global-feedback" hidden></div>
+
+      <!-- Catalog & Cart -->
+      <section class="card" data-testid="catalog-section">
+        <div class="section-header">
+          <h2>Product Catalog</h2>
+          <button id="refresh-catalog-btn" type="button" class="btn btn-ghost" data-testid="refresh-catalog">Refresh</button>
+        </div>
+        <div id="catalog-list" class="catalog-grid" data-testid="catalog-list"></div>
+
+        <div class="cart-box" data-testid="cart-box">
+          <div class="cart-summary">
+            <div>
+              <strong>Cart:</strong>
+              <span id="cart-items-label" data-testid="cart-summary">0 items</span>
+            </div>
+            <label class="checkbox-inline">
+              <input id="auto-fulfill-toggle" type="checkbox" data-testid="auto-fulfill-toggle" />
+              <span>Auto-fulfill via Worker</span>
+            </label>
+          </div>
+          <div class="cart-actions">
+            <button id="clear-cart-btn" type="button" class="btn btn-ghost" data-testid="clear-cart">Clear</button>
+            <button id="checkout-submit" type="button" class="btn btn-primary" data-testid="checkout-submit" disabled>Place Order</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Live Orders -->
+      <section class="card" data-testid="orders-section">
+        <div class="section-header">
+          <h2>Orders <span class="live-hint">(SignalR Live)</span></h2>
+        </div>
+        <div id="orders-list" class="orders-list" data-testid="orders-list"></div>
+      </section>
+
+      <!-- Operator & Admin Inventory Panel (rendered only for Operator/Admin) -->
+      <section id="admin-panel" class="card admin-card" data-testid="admin-panel" hidden>
+        <div class="section-header">
+          <h2>Operator &amp; Admin Inventory Controls</h2>
+        </div>
+
+        <form id="create-product-form" class="create-product-form" data-testid="create-product-form" hidden>
+          <h3>Create New Product (Admin)</h3>
+          <div class="form-row">
+            <input id="create-sku" type="text" placeholder="SKU (e.g. SKU-100)" required data-testid="create-sku-input" />
+            <input id="create-name" type="text" placeholder="Product Name" required data-testid="create-name-input" />
+            <input id="create-price" type="number" step="0.01" min="0.01" placeholder="Price" required data-testid="create-price-input" />
+            <select id="create-currency" data-testid="create-currency-select">
+              <option value="RUB">RUB</option>
+              <option value="USD">USD</option>
+              <option value="EUR">EUR</option>
+            </select>
+            <input id="create-stock" type="number" step="1" min="0" value="10" placeholder="Initial Stock" required data-testid="create-stock-input" />
+            <button type="submit" class="btn btn-primary" data-testid="create-product-submit">Create SKU</button>
+          </div>
+        </form>
+
+        <div id="admin-stock-list" class="admin-stock-list" data-testid="admin-stock-list"></div>
+      </section>
+    </div>
+  </main>
+
+  <script src="/lib/signalr.min.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

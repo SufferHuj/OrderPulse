@@ -21,3 +21,6 @@ csharp_indent_case_contents = true
 csharp_indent_switch_labels = true
 csharp_style_namespace_declarations = file_scoped:suggestion
 dotnet_diagnostic.CS1591.severity = none
+
+[**/Migrations/*.cs]
+generated_code = true
