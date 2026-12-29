@@ -194,13 +194,50 @@ jobs:
             --assembly OrderPulse.QaFramework \
             --min-line 85
 
-      - name: Layer 6 — Docker Compose Stack, NBomber Mixed Load SLA & Post-Load DB Reconcile
-        id: load_and_reconcile
+      - name: Start Docker Compose cross-process stack (API + standalone Worker)
+        id: compose_up
         run: |
           cp .env.example .env
           docker compose up -d --build --wait
           curl -fsS http://127.0.0.1:5000/health
 
+      - name: Cross-Process E2E Smoke — Worker -> Internal Notify -> API -> SignalR & DLQ
+        id: compose_smoke
+        env:
+          TEST_BASE_URL: "http://127.0.0.1:5000"
+          TEST_GRPC_URL: "http://127.0.0.1:5001"
+          TEST_DB_CONNECTION: "Host=127.0.0.1;Port=5438;Database=orderpulse;Username=orderpulse;Password=orderpulse_local_dev_pwd"
+          TEST_RABBITMQ_HOST: "127.0.0.1"
+          TEST_RABBITMQ_PORT: "5672"
+          TEST_RABBITMQ_USER: "orderpulse"
+          TEST_RABBITMQ_PASSWORD: "orderpulse_local_rmq_pwd"
+        run: |
+          mkdir -p "${{ github.workspace }}/allure-results-compose"
+          cat <<EOF > "${{ github.workspace }}/allure-compose.json"
+          {
+            "allure": {
+              "directory": "${{ github.workspace }}/allure-results-compose"
+            }
+          }
+          EOF
+          export ALLURE_CONFIG="${{ github.workspace }}/allure-compose.json"
+
+          dotnet test tests/OrderPulse.Tests.E2E/OrderPulse.Tests.E2E.csproj \
+            --configuration Release \
+            --no-build \
+            --filter "FullyQualifiedName~BackendAsyncPipelineAndDlqTests" \
+            --settings allure.runsettings
+
+          dotnet run --project tools/OrderPulse.CiTools/OrderPulse.CiTools.csproj \
+            --configuration Release \
+            --no-build -- \
+            audit-allure "${{ github.workspace }}/allure-results-compose" \
+            --secret-env BOOTSTRAP_ADMIN_PASSWORD \
+            --secret-env BOOTSTRAP_OPERATOR_PASSWORD
+
+      - name: Layer 6 — NBomber Mixed Load SLA & Post-Load DB Reconcile
+        id: load_and_reconcile
+        run: |
           dotnet run --project tests/OrderPulse.LoadTests/OrderPulse.LoadTests.csproj \
             --configuration Release \
             --no-build -- \
@@ -238,6 +275,7 @@ jobs:
             ci-summary \
             --allure-dir "${{ github.workspace }}/allure-results-integration" \
             --coverage-status "${{ steps.coverage_gate.outcome }}" \
+            --compose-smoke-status "${{ steps.compose_smoke.outcome }}" \
             --reconcile-status "${{ steps.load_and_reconcile.outcome }}" \
             --audit-status "${{ steps.audit_integration.outcome }}"
 

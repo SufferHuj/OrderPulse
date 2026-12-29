@@ -70,6 +70,7 @@ public static class CiSummaryCommand
     {
         var allureDir = "allure-results";
         var coverageStatus = "n/a";
+        var composeSmokeStatus = "n/a";
         var reconcileStatus = "n/a";
         var auditStatus = "n/a";
 
@@ -87,6 +88,10 @@ public static class CiSummaryCommand
             else if (string.Equals(args[i], "--coverage-status", StringComparison.OrdinalIgnoreCase))
             {
                 coverageStatus = args[++i];
+            }
+            else if (string.Equals(args[i], "--compose-smoke-status", StringComparison.OrdinalIgnoreCase))
+            {
+                composeSmokeStatus = args[++i];
             }
             else if (string.Equals(args[i], "--reconcile-status", StringComparison.OrdinalIgnoreCase))
             {
@@ -124,6 +129,7 @@ public static class CiSummaryCommand
         sb.AppendLine($"| **TEST_SEED** | `{seed}` |");
         sb.AppendLine($"| **Allure Integration Results** | `{passed + failed + broken + skipped}` total (Passed: `{passed}`, Failed: `{failed}`, Broken: `{broken}`, Skipped: `{skipped}`) |");
         sb.AppendLine($"| **QaFramework Coverage (>= 85%)** | `{coverageStatus}` |");
+        sb.AppendLine($"| **Cross-Process Compose E2E Smoke** | `{composeSmokeStatus}` |");
         sb.AppendLine($"| **NBomber SLA & DB Reconcile** | `{reconcileStatus}` |");
         sb.AppendLine($"| **Allure Secret Audit** | `{auditStatus}` |");
 

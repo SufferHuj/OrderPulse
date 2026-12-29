@@ -40,7 +40,7 @@ public static class Program
         Console.WriteLine("  audit-allure <dir> [--secret-env VAR]...");
         Console.WriteLine("  reconcile [--connection-string CS]");
         Console.WriteLine("  allure-meta <dir>");
-        Console.WriteLine("  ci-summary [--allure-dir DIR] [--coverage-status S] [--reconcile-status S] [--audit-status S]");
+        Console.WriteLine("  ci-summary [--allure-dir DIR] [--coverage-status S] [--compose-smoke-status S] [--reconcile-status S] [--audit-status S]");
         Console.WriteLine("  check-coverage <dir> [--assembly OrderPulse.QaFramework] [--min-line 85]");
         Console.WriteLine("  install-browsers [--with-deps]");
     }
