@@ -1,7 +1,7 @@
-using System.Diagnostics;
 using Dapper;
 using FluentAssertions;
 using Npgsql;
+using OrderPulse.QaFramework.Polling;
 
 namespace OrderPulse.QaFramework.Db;
 
@@ -168,66 +168,55 @@ public sealed class OrderDbVerifier
         TimeSpan timeout,
         CancellationToken ct = default)
     {
-        var sw = Stopwatch.StartNew();
         DbOutboxSnapshot? latest = null;
-
-        while (sw.Elapsed < timeout)
-        {
-            await using var conn = new NpgsqlConnection(_connectionString);
-            latest = await conn.QueryFirstOrDefaultAsync<DbOutboxSnapshot>(
-                """
-                SELECT
-                    id AS Id,
-                    event_type AS EventType,
-                    routing_key AS RoutingKey,
-                    aggregate_id AS AggregateId,
-                    created_at AS CreatedAt,
-                    published_at AS PublishedAt,
-                    retry_count AS RetryCount,
-                    last_error AS LastError
-                FROM outbox_messages
-                WHERE aggregate_id = @AggregateId AND event_type = @EventType
-                ORDER BY created_at DESC
-                LIMIT 1;
-                """,
-                new { AggregateId = aggregateId, EventType = eventType });
-
-            if (latest?.PublishedAt is not null)
+        return await BoundedPoller.WaitForAsync(
+            async token =>
             {
-                return latest;
-            }
+                await using var conn = new NpgsqlConnection(_connectionString);
+                latest = await conn.QueryFirstOrDefaultAsync<DbOutboxSnapshot>(
+                    """
+                    SELECT
+                        id AS Id,
+                        event_type AS EventType,
+                        routing_key AS RoutingKey,
+                        aggregate_id AS AggregateId,
+                        created_at AS CreatedAt,
+                        published_at AS PublishedAt,
+                        retry_count AS RetryCount,
+                        last_error AS LastError
+                    FROM outbox_messages
+                    WHERE aggregate_id = @AggregateId AND event_type = @EventType
+                    ORDER BY created_at DESC
+                    LIMIT 1;
+                    """,
+                    new { AggregateId = aggregateId, EventType = eventType });
 
-            await PollIntervalAsync(ct);
-        }
-
-        throw new TimeoutException(
-            $"Timed out after {timeout.TotalSeconds:0.##}s waiting for outbox '{eventType}' on aggregate '{aggregateId}' to be published. Last seen: {latest}");
+                return (latest?.PublishedAt is not null, latest);
+            },
+            timeout,
+            TimeSpan.FromMilliseconds(25),
+            () => $"Timed out after {timeout.TotalSeconds:0.##}s waiting for outbox '{eventType}' on aggregate '{aggregateId}' to be published. Last seen: {latest}",
+            ct);
     }
 
-    public async Task WaitForMessageProcessedAsync(
+    public Task WaitForMessageProcessedAsync(
         Guid messageId,
         TimeSpan timeout,
         string consumerName = "fulfillment-worker",
         CancellationToken ct = default)
     {
-        var sw = Stopwatch.StartNew();
-        while (sw.Elapsed < timeout)
-        {
-            await using var conn = new NpgsqlConnection(_connectionString);
-            var exists = await conn.ExecuteScalarAsync<bool>(
-                "SELECT EXISTS (SELECT 1 FROM processed_messages WHERE message_id = @Mid AND consumer_name = @Consumer);",
-                new { Mid = messageId, Consumer = consumerName });
-
-            if (exists)
+        return BoundedPoller.WaitUntilAsync(
+            async _ =>
             {
-                return;
-            }
-
-            await PollIntervalAsync(ct);
-        }
-
-        throw new TimeoutException(
-            $"Timed out after {timeout.TotalSeconds:0.##}s waiting for message '{messageId}' to be recorded in processed_messages.");
+                await using var conn = new NpgsqlConnection(_connectionString);
+                return await conn.ExecuteScalarAsync<bool>(
+                    "SELECT EXISTS (SELECT 1 FROM processed_messages WHERE message_id = @Mid AND consumer_name = @Consumer);",
+                    new { Mid = messageId, Consumer = consumerName });
+            },
+            timeout,
+            TimeSpan.FromMilliseconds(25),
+            () => $"Timed out after {timeout.TotalSeconds:0.##}s waiting for message '{messageId}' to be recorded in processed_messages.",
+            ct);
     }
 
     public async Task<DbOrderSnapshot> WaitForOrderStatusAsync(
@@ -236,23 +225,18 @@ public sealed class OrderDbVerifier
         TimeSpan timeout,
         CancellationToken ct = default)
     {
-        var sw = Stopwatch.StartNew();
         string? lastStatus = null;
-
-        while (sw.Elapsed < timeout)
-        {
-            var snap = await GetOrderSnapshotAsync(orderId);
-            lastStatus = snap.Status;
-            if (string.Equals(snap.Status, expectedStatus, StringComparison.Ordinal))
+        return await BoundedPoller.WaitForAsync(
+            async _ =>
             {
-                return snap;
-            }
-
-            await PollIntervalAsync(ct);
-        }
-
-        throw new TimeoutException(
-            $"Timed out after {timeout.TotalSeconds:0.##}s waiting for order '{orderId}' to reach '{expectedStatus}' (last status: '{lastStatus}').");
+                var snap = await GetOrderSnapshotAsync(orderId);
+                lastStatus = snap.Status;
+                return (string.Equals(snap.Status, expectedStatus, StringComparison.Ordinal), snap);
+            },
+            timeout,
+            TimeSpan.FromMilliseconds(25),
+            () => $"Timed out after {timeout.TotalSeconds:0.##}s waiting for order '{orderId}' to reach '{expectedStatus}' (last status: '{lastStatus}').",
+            ct);
     }
 
     public async Task<GlobalIntegrityReport> VerifyGlobalIntegrityAsync()
@@ -304,7 +288,4 @@ public sealed class OrderDbVerifier
             orderTotalMismatches,
             stuckOutbox);
     }
-
-    private static Task PollIntervalAsync(CancellationToken ct) =>
-        Task.Delay(TimeSpan.FromMilliseconds(25), ct);
 }

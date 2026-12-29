@@ -3,7 +3,10 @@ using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using OrderPulse.Api.Configuration;
+using OrderPulse.Api.Dtos;
+using OrderPulse.Api.Errors;
 using OrderPulse.Api.Security;
+using OrderPulse.Api.Services;
 using OrderPulse.Fulfillment.Options;
 using OrderPulse.Fulfillment.Security;
 using Xunit;
@@ -109,6 +112,36 @@ public sealed class ProductionStartupGuardAndCryptoTests
         pair.AccessToken.Should().StartWith("eyJ");
         pair.RefreshToken.Should().NotBeNullOrWhiteSpace();
         pair.RefreshTokenHash.Should().Be(JwtTokenService.HashRefreshToken(pair.RefreshToken));
+    }
+
+    [Fact]
+    public void OrderRequestHasher_IsOrderIndependent_AndDetectsAutoFulfillAndValidationErrors()
+    {
+        var prodA = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        var prodB = Guid.Parse("22222222-2222-2222-2222-222222222222");
+
+        var reqAB = new CreateOrderRequest(
+            new[] { new CreateOrderItemRequest(prodA, 2), new CreateOrderItemRequest(prodB, 3) },
+            AutoFulfill: false);
+        var reqBA = new CreateOrderRequest(
+            new[] { new CreateOrderItemRequest(prodB, 3), new CreateOrderItemRequest(prodA, 2) },
+            AutoFulfill: false);
+        var reqAuto = new CreateOrderRequest(
+            new[] { new CreateOrderItemRequest(prodA, 2), new CreateOrderItemRequest(prodB, 3) },
+            AutoFulfill: true);
+
+        var (_, key1, hashAB) = OrderRequestHasher.ValidateAndNormalize(reqAB, "  idem-1  ");
+        var (_, _, hashBA) = OrderRequestHasher.ValidateAndNormalize(reqBA, null);
+        var (_, _, hashAuto) = OrderRequestHasher.ValidateAndNormalize(reqAuto, null);
+
+        key1.Should().Be("idem-1");
+        hashAB.Should().Be(hashBA, "canonical request_hash must not depend on item order");
+        hashAB.Should().NotBe(hashAuto, "changing auto_fulfill must change canonical request_hash");
+
+        var dupAct = () => OrderRequestHasher.ValidateAndNormalize(
+            new CreateOrderRequest(new[] { new CreateOrderItemRequest(prodA, 1), new CreateOrderItemRequest(prodA, 2) }),
+            null);
+        dupAct.Should().Throw<DomainException>().Which.ErrorCode.Should().Be("DUPLICATE_ORDER_ITEMS");
     }
 
     private sealed class FakeHostEnvironment : IHostEnvironment

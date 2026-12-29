@@ -7,7 +7,7 @@ using OrderPulse.QaFramework.Security;
 
 namespace OrderPulse.QaFramework.OpenApi;
 
-internal static class NSwagBridgeDocument
+internal static class OpenApiSchemaExtractor
 {
     private static readonly string[] JsonMediaTypes = { "application/json", "application/problem+json", "text/json" };
 
@@ -124,7 +124,7 @@ public sealed class OpenApiContractValidator
             await LoadAndVerifyDocumentAsync(ct);
         }
 
-        var schema = NSwagBridgeDocument.ExtractResponseSchema(
+        var schema = OpenApiSchemaExtractor.ExtractResponseSchema(
             _cachedSwaggerJson!,
             pathTemplate,
             method.Method,

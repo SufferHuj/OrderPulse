@@ -2,6 +2,7 @@ using FluentAssertions;
 using OrderPulse.QaFramework.Config;
 using OrderPulse.QaFramework.Contracts;
 using OrderPulse.QaFramework.Data;
+using OrderPulse.QaFramework.Polling;
 using OrderPulse.QaFramework.Reporting;
 using Xunit;
 
@@ -104,5 +105,31 @@ public sealed class ValidatorsAndDataGeneratorTests
         value.Should().Be(42);
         await AllureSafe.StepAsync("Void step", () => Task.CompletedTask);
         AllureSafe.AddTextAttachment("sample", "text/plain", "safe content");
+    }
+
+    [Fact]
+    public async Task BoundedPoller_ReturnsOnMatch_AndThrowsInformativeTimeoutWhenExpired()
+    {
+        var attempts = 0;
+        var matched = await BoundedPoller.WaitForAsync(
+            _ =>
+            {
+                attempts++;
+                return Task.FromResult((attempts >= 2, attempts >= 2 ? "ready" : null));
+            },
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromMilliseconds(10),
+            () => "should not time out");
+
+        matched.Should().Be("ready");
+        attempts.Should().Be(2);
+
+        var timeoutAct = async () => await BoundedPoller.WaitUntilAsync(
+            _ => Task.FromResult(false),
+            TimeSpan.FromMilliseconds(40),
+            TimeSpan.FromMilliseconds(10),
+            () => "custom timeout diagnostic");
+
+        await timeoutAct.Should().ThrowAsync<TimeoutException>().WithMessage("custom timeout diagnostic");
     }
 }

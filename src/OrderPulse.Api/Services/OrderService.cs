@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using OrderPulse.Api.Data;
@@ -37,122 +35,27 @@ public sealed class OrderService
         string correlationId,
         CancellationToken cancellationToken = default)
     {
-        if (request.Items is null || request.Items.Count == 0)
-        {
-            throw DomainException.Unprocessable("VALIDATION_ERROR", "Order must contain at least one item.");
-        }
-
-        if (request.Items.Count > 50)
-        {
-            throw DomainException.Unprocessable("VALIDATION_ERROR", "Order cannot contain more than 50 distinct items.");
-        }
-
-        var seenProducts = new HashSet<Guid>();
-        foreach (var item in request.Items)
-        {
-            if (item.ProductId == Guid.Empty)
-            {
-                throw DomainException.Unprocessable("VALIDATION_ERROR", "Item product_id must be a valid non-empty UUID.");
-            }
-
-            if (item.Quantity <= 0)
-            {
-                throw DomainException.Unprocessable("VALIDATION_ERROR", "Item quantity must be strictly positive.");
-            }
-
-            if (!seenProducts.Add(item.ProductId))
-            {
-                throw DomainException.Unprocessable("DUPLICATE_ORDER_ITEMS", $"Duplicate product_id '{item.ProductId}' in order items.");
-            }
-        }
-
-        var idempotencyKey = string.IsNullOrWhiteSpace(rawIdempotencyKey) ? null : rawIdempotencyKey.Trim();
-        if (idempotencyKey is not null && idempotencyKey.Length > 128)
-        {
-            throw DomainException.Unprocessable("VALIDATION_ERROR", "Idempotency-Key must not exceed 128 characters.");
-        }
-
-        var sortedItems = request.Items
-            .OrderBy(i => i.ProductId.ToString("D"), StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        var requestHash = ComputeCanonicalRequestHash(sortedItems, request.AutoFulfill);
+        var (sortedItems, idempotencyKey, requestHash) = OrderRequestHasher.ValidateAndNormalize(request, rawIdempotencyKey);
 
         await using var tx = await _db.Database.BeginTransactionAsync(cancellationToken);
 
         if (idempotencyKey is not null)
         {
-            var scopeKey = $"{userId:D}:{idempotencyKey}";
-            await _db.Database.ExecuteSqlInterpolatedAsync(
-                $"SELECT pg_advisory_xact_lock(hashtextextended({scopeKey}, 0))",
-                cancellationToken);
-
-            var existingOrder = await _db.Orders
-                .AsNoTracking()
-                .Include(o => o.Items)
-                .ThenInclude(i => i.Product)
-                .FirstOrDefaultAsync(o => o.UserId == userId && o.IdempotencyKey == idempotencyKey, cancellationToken);
-
-            if (existingOrder is not null)
+            var replay = await TryResolveIdempotentReplayAsync(userId, idempotencyKey, requestHash, cancellationToken);
+            if (replay is not null)
             {
-                if (!string.Equals(existingOrder.RequestHash, requestHash, StringComparison.Ordinal))
-                {
-                    await tx.RollbackAsync(cancellationToken);
-                    throw DomainException.Conflict(
-                        "IDEMPOTENCY_CONFLICT",
-                        "Idempotency-Key has already been used with a different request payload.");
-                }
-
                 await tx.CommitAsync(cancellationToken);
-                return new OrderCreationOutcome(MapOrder(existingOrder), IsIdempotentReplay: true);
+                return new OrderCreationOutcome(replay, IsIdempotentReplay: true);
             }
         }
 
         var productIds = sortedItems.Select(i => i.ProductId).ToArray();
-        var lockedProducts = await _db.Products
-            .FromSqlInterpolated($"SELECT * FROM products WHERE id = ANY({productIds}) ORDER BY id ASC FOR UPDATE")
-            .ToListAsync(cancellationToken);
+        var productsById = await LockProductsInCanonicalOrderAsync(productIds, cancellationToken);
 
-        var productsById = lockedProducts.ToDictionary(p => p.Id);
-        foreach (var reqItem in sortedItems)
-        {
-            if (!productsById.TryGetValue(reqItem.ProductId, out var product))
-            {
-                await tx.RollbackAsync(cancellationToken);
-                throw DomainException.NotFound("PRODUCT_NOT_FOUND", $"Product '{reqItem.ProductId}' was not found.");
-            }
-
-            if (!product.IsActive)
-            {
-                await tx.RollbackAsync(cancellationToken);
-                throw DomainException.Conflict("PRODUCT_INACTIVE", $"Product '{product.Sku}' is not active.");
-            }
-        }
-
-        var distinctCurrencies = lockedProducts.Select(p => p.Currency).Distinct(StringComparer.Ordinal).ToList();
-        if (distinctCurrencies.Count > 1)
-        {
-            await tx.RollbackAsync(cancellationToken);
-            throw DomainException.Unprocessable(
-                "MIXED_CURRENCIES",
-                $"Cannot mix currencies ({string.Join(", ", distinctCurrencies)}) in a single order.");
-        }
-
-        foreach (var reqItem in sortedItems)
-        {
-            var product = productsById[reqItem.ProductId];
-            if (product.StockAvailable < reqItem.Quantity)
-            {
-                await tx.RollbackAsync(cancellationToken);
-                throw DomainException.Conflict(
-                    "INSUFFICIENT_STOCK",
-                    $"Insufficient stock for SKU '{product.Sku}': requested {reqItem.Quantity}, available {product.StockAvailable}.");
-            }
-        }
+        var currency = ValidateProductsAndStockForOrder(sortedItems, productsById);
 
         var now = DateTimeOffset.UtcNow;
         var orderId = Guid.NewGuid();
-        var currency = distinctCurrencies[0];
         var totalAmount = 0m;
         var orderItems = new List<OrderItem>(sortedItems.Count);
         var reservations = new List<InventoryReservation>(sortedItems.Count);
@@ -166,10 +69,9 @@ public sealed class OrderService
             product.StockReserved += reqItem.Quantity;
             product.UpdatedAt = now;
 
-            var lineTotal = product.Price * reqItem.Quantity;
-            totalAmount += lineTotal;
+            totalAmount += product.Price * reqItem.Quantity;
 
-            var orderItem = new OrderItem
+            orderItems.Add(new OrderItem
             {
                 Id = Guid.NewGuid(),
                 OrderId = orderId,
@@ -177,8 +79,7 @@ public sealed class OrderService
                 Quantity = reqItem.Quantity,
                 UnitPrice = product.Price,
                 Product = product
-            };
-            orderItems.Add(orderItem);
+            });
 
             reservations.Add(new InventoryReservation
             {
@@ -191,20 +92,8 @@ public sealed class OrderService
                 UpdatedAt = now
             });
 
-            stockNotifications.Add(new StockUpdatedEventDto(
-                product.Id,
-                product.Sku,
-                product.StockTotal,
-                product.StockAvailable,
-                product.StockReserved,
-                now));
-
-            eventItems.Add(new OrderItemEventDto(
-                product.Id,
-                product.Sku,
-                product.Name,
-                reqItem.Quantity,
-                product.Price));
+            stockNotifications.Add(BuildStockUpdatedEvent(product, now));
+            eventItems.Add(new OrderItemEventDto(product.Id, product.Sku, product.Name, reqItem.Quantity, product.Price));
         }
 
         var order = new Order
@@ -223,56 +112,28 @@ public sealed class OrderService
             Reservations = reservations
         };
 
-        var outboxId = Guid.NewGuid();
-        var effectiveCorrelationId = string.IsNullOrWhiteSpace(correlationId) ? outboxId.ToString("N") : correlationId;
-        var createdIntegrationEvt = new OrderCreatedIntegrationEvent(
-            outboxId,
-            order.Id,
-            order.UserId,
-            order.Status,
-            order.Currency,
-            order.TotalAmount,
-            order.AutoFulfill,
-            effectiveCorrelationId,
-            now,
-            eventItems);
-
-        var outbox = new OutboxMessage
-        {
-            Id = outboxId,
-            EventType = "OrderCreated",
-            RoutingKey = MessagingTopology.OrderCreatedRoutingKey,
-            AggregateId = order.Id,
-            Payload = JsonSerializer.Serialize(createdIntegrationEvt, OrderPulseJson.SerializerOptions),
-            CorrelationId = effectiveCorrelationId,
-            CreatedAt = now,
-            RetryCount = 0
-        };
-
         _db.Orders.Add(order);
-        _db.OutboxMessages.Add(outbox);
+        _db.OutboxMessages.Add(BuildOrderCreatedOutbox(order, eventItems, correlationId, now));
 
         await _db.SaveChangesAsync(cancellationToken);
         await tx.CommitAsync(cancellationToken);
 
         _outboxSignal.Signal();
 
-        var orderCreatedRealtime = new OrderEventDto(
-            order.Id,
-            order.UserId,
-            order.Status,
-            order.Currency,
-            order.TotalAmount,
-            order.AutoFulfill,
-            order.CreatedAt,
-            order.UpdatedAt,
-            eventItems);
+        await _realtimeNotifier.NotifyOrderCreatedAsync(
+            new OrderEventDto(
+                order.Id,
+                order.UserId,
+                order.Status,
+                order.Currency,
+                order.TotalAmount,
+                order.AutoFulfill,
+                order.CreatedAt,
+                order.UpdatedAt,
+                eventItems),
+            cancellationToken);
 
-        await _realtimeNotifier.NotifyOrderCreatedAsync(orderCreatedRealtime, cancellationToken);
-        foreach (var stockNotification in stockNotifications)
-        {
-            await _realtimeNotifier.NotifyStockUpdatedAsync(stockNotification, cancellationToken);
-        }
+        await EmitStockUpdatesAsync(stockNotifications, cancellationToken);
 
         return new OrderCreationOutcome(MapOrder(order), IsIdempotentReplay: false);
     }
@@ -292,10 +153,7 @@ public sealed class OrderService
             .Include(o => o.Items)
             .ThenInclude(i => i.Product);
 
-        var isPrivileged = string.Equals(actorRole, UserRoles.Operator, StringComparison.Ordinal) ||
-                           string.Equals(actorRole, UserRoles.Admin, StringComparison.Ordinal);
-
-        if (!isPrivileged)
+        if (!IsOperatorOrAdmin(actorRole))
         {
             query = query.Where(o => o.UserId == actorUserId);
         }
@@ -335,44 +193,21 @@ public sealed class OrderService
     {
         await using var tx = await _db.Database.BeginTransactionAsync(cancellationToken);
 
-        var order = await _db.Orders
-            .FromSqlInterpolated($"SELECT * FROM orders WHERE id = {orderId} FOR UPDATE")
-            .FirstOrDefaultAsync(cancellationToken);
-
-        if (order is null)
-        {
-            await tx.RollbackAsync(cancellationToken);
-            throw DomainException.NotFound("ORDER_NOT_FOUND", $"Order '{orderId}' was not found.");
-        }
-
+        var order = await LockOrderForUpdateAsync(orderId, cancellationToken);
         EnsureOrderAccess(order, actorUserId, actorRole);
 
         if (!string.Equals(order.Status, OrderStatuses.Reserved, StringComparison.Ordinal) &&
             !string.Equals(order.Status, OrderStatuses.Packed, StringComparison.Ordinal))
         {
-            await tx.RollbackAsync(cancellationToken);
-            throw DomainException.Conflict(
-                "INVALID_STATE_TRANSITION",
-                $"Cannot cancel order in status '{order.Status}'.");
+            throw DomainException.Conflict("INVALID_STATE_TRANSITION", $"Cannot cancel order in status '{order.Status}'.");
         }
 
-        var items = await _db.OrderItems
-            .Where(i => i.OrderId == orderId)
-            .OrderBy(i => i.ProductId)
-            .ToListAsync(cancellationToken);
-
-        var productIds = items.Select(i => i.ProductId).ToArray();
-        var lockedProducts = await _db.Products
-            .FromSqlInterpolated($"SELECT * FROM products WHERE id = ANY({productIds}) ORDER BY id ASC FOR UPDATE")
-            .ToListAsync(cancellationToken);
-
-        var reservations = await _db.InventoryReservations
-            .Where(r => r.OrderId == orderId)
-            .ToListAsync(cancellationToken);
+        var items = await LoadOrderedItemsAsync(orderId, cancellationToken);
+        var productsById = await LockProductsInCanonicalOrderAsync(items.Select(i => i.ProductId).ToArray(), cancellationToken);
+        var reservations = await _db.InventoryReservations.Where(r => r.OrderId == orderId).ToListAsync(cancellationToken);
 
         var now = DateTimeOffset.UtcNow;
         var previousStatus = order.Status;
-        var productsById = lockedProducts.ToDictionary(p => p.Id);
         var stockNotifications = new List<StockUpdatedEventDto>(items.Count);
 
         foreach (var item in items)
@@ -382,14 +217,7 @@ public sealed class OrderService
             product.StockAvailable += item.Quantity;
             product.UpdatedAt = now;
             item.Product = product;
-
-            stockNotifications.Add(new StockUpdatedEventDto(
-                product.Id,
-                product.Sku,
-                product.StockTotal,
-                product.StockAvailable,
-                product.StockReserved,
-                now));
+            stockNotifications.Add(BuildStockUpdatedEvent(product, now));
         }
 
         foreach (var reservation in reservations)
@@ -402,23 +230,12 @@ public sealed class OrderService
         order.UpdatedAt = now;
         order.Items = items;
 
-        var outbox = CreateStatusChangedOutbox(order, previousStatus, OrderStatuses.Cancelled, correlationId, now);
-        _db.OutboxMessages.Add(outbox);
+        _db.OutboxMessages.Add(BuildStatusChangedOutbox(order, previousStatus, OrderStatuses.Cancelled, correlationId, now));
 
         await _db.SaveChangesAsync(cancellationToken);
         await tx.CommitAsync(cancellationToken);
 
-        _outboxSignal.Signal();
-
-        await _realtimeNotifier.NotifyOrderStatusChangedAsync(
-            new OrderStatusChangedEventDto(order.Id, order.UserId, previousStatus, OrderStatuses.Cancelled, now),
-            cancellationToken);
-
-        foreach (var stockNotification in stockNotifications)
-        {
-            await _realtimeNotifier.NotifyStockUpdatedAsync(stockNotification, cancellationToken);
-        }
-
+        await EmitPostCommitTransitionAsync(order, previousStatus, stockNotifications, now, cancellationToken);
         return MapOrder(order);
     }
 
@@ -429,21 +246,8 @@ public sealed class OrderService
     {
         await using var tx = await _db.Database.BeginTransactionAsync(cancellationToken);
 
-        var order = await _db.Orders
-            .FromSqlInterpolated($"SELECT * FROM orders WHERE id = {orderId} FOR UPDATE")
-            .FirstOrDefaultAsync(cancellationToken);
-
-        if (order is null)
-        {
-            await tx.RollbackAsync(cancellationToken);
-            throw DomainException.NotFound("ORDER_NOT_FOUND", $"Order '{orderId}' was not found.");
-        }
-
-        var items = await _db.OrderItems
-            .Where(i => i.OrderId == orderId)
-            .OrderBy(i => i.ProductId)
-            .ToListAsync(cancellationToken);
-
+        var order = await LockOrderForUpdateAsync(orderId, cancellationToken);
+        var items = await LoadOrderedItemsAsync(orderId, cancellationToken);
         var productIds = items.Select(i => i.ProductId).ToArray();
         var now = DateTimeOffset.UtcNow;
         var previousStatus = order.Status;
@@ -466,15 +270,9 @@ public sealed class OrderService
         }
         else if (string.Equals(order.Status, OrderStatuses.Packed, StringComparison.Ordinal))
         {
-            var lockedProducts = await _db.Products
-                .FromSqlInterpolated($"SELECT * FROM products WHERE id = ANY({productIds}) ORDER BY id ASC FOR UPDATE")
-                .ToListAsync(cancellationToken);
+            var productsById = await LockProductsInCanonicalOrderAsync(productIds, cancellationToken);
+            var reservations = await _db.InventoryReservations.Where(r => r.OrderId == orderId).ToListAsync(cancellationToken);
 
-            var reservations = await _db.InventoryReservations
-                .Where(r => r.OrderId == orderId)
-                .ToListAsync(cancellationToken);
-
-            var productsById = lockedProducts.ToDictionary(p => p.Id);
             foreach (var item in items)
             {
                 var product = productsById[item.ProductId];
@@ -482,14 +280,7 @@ public sealed class OrderService
                 product.StockTotal -= item.Quantity;
                 product.UpdatedAt = now;
                 item.Product = product;
-
-                stockNotifications.Add(new StockUpdatedEventDto(
-                    product.Id,
-                    product.Sku,
-                    product.StockTotal,
-                    product.StockAvailable,
-                    product.StockReserved,
-                    now));
+                stockNotifications.Add(BuildStockUpdatedEvent(product, now));
             }
 
             foreach (var reservation in reservations)
@@ -503,50 +294,190 @@ public sealed class OrderService
         }
         else
         {
-            await tx.RollbackAsync(cancellationToken);
-            throw DomainException.Conflict(
-                "INVALID_STATE_TRANSITION",
-                $"Cannot advance order from terminal status '{order.Status}'.");
+            throw DomainException.Conflict("INVALID_STATE_TRANSITION", $"Cannot advance order from terminal status '{order.Status}'.");
         }
 
         order.Items = items;
-        var outbox = CreateStatusChangedOutbox(order, previousStatus, order.Status, correlationId, now);
-        _db.OutboxMessages.Add(outbox);
+        _db.OutboxMessages.Add(BuildStatusChangedOutbox(order, previousStatus, order.Status, correlationId, now));
 
         await _db.SaveChangesAsync(cancellationToken);
         await tx.CommitAsync(cancellationToken);
 
+        await EmitPostCommitTransitionAsync(order, previousStatus, stockNotifications, now, cancellationToken);
+        return MapOrder(order);
+    }
+
+    private async Task<OrderResponse?> TryResolveIdempotentReplayAsync(
+        Guid userId,
+        string idempotencyKey,
+        string requestHash,
+        CancellationToken cancellationToken)
+    {
+        var scopeKey = $"{userId:D}:{idempotencyKey}";
+        await _db.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT pg_advisory_xact_lock(hashtextextended({scopeKey}, 0))",
+            cancellationToken);
+
+        var existingOrder = await _db.Orders
+            .AsNoTracking()
+            .Include(o => o.Items)
+            .ThenInclude(i => i.Product)
+            .FirstOrDefaultAsync(o => o.UserId == userId && o.IdempotencyKey == idempotencyKey, cancellationToken);
+
+        if (existingOrder is null)
+        {
+            return null;
+        }
+
+        if (!string.Equals(existingOrder.RequestHash, requestHash, StringComparison.Ordinal))
+        {
+            throw DomainException.Conflict(
+                "IDEMPOTENCY_CONFLICT",
+                "Idempotency-Key has already been used with a different request payload.");
+        }
+
+        return MapOrder(existingOrder);
+    }
+
+    private async Task<Order> LockOrderForUpdateAsync(Guid orderId, CancellationToken cancellationToken)
+    {
+        return await _db.Orders
+            .FromSqlInterpolated($"SELECT * FROM orders WHERE id = {orderId} FOR UPDATE")
+            .FirstOrDefaultAsync(cancellationToken)
+            ?? throw DomainException.NotFound("ORDER_NOT_FOUND", $"Order '{orderId}' was not found.");
+    }
+
+    private async Task<Dictionary<Guid, Product>> LockProductsInCanonicalOrderAsync(
+        Guid[] productIds,
+        CancellationToken cancellationToken)
+    {
+        var locked = await _db.Products
+            .FromSqlInterpolated($"SELECT * FROM products WHERE id = ANY({productIds}) ORDER BY id ASC FOR UPDATE")
+            .ToListAsync(cancellationToken);
+
+        return locked.ToDictionary(p => p.Id);
+    }
+
+    private Task<List<OrderItem>> LoadOrderedItemsAsync(Guid orderId, CancellationToken cancellationToken) =>
+        _db.OrderItems
+            .Where(i => i.OrderId == orderId)
+            .OrderBy(i => i.ProductId)
+            .ToListAsync(cancellationToken);
+
+    private static string ValidateProductsAndStockForOrder(
+        IReadOnlyList<CreateOrderItemRequest> sortedItems,
+        Dictionary<Guid, Product> productsById)
+    {
+        foreach (var reqItem in sortedItems)
+        {
+            if (!productsById.TryGetValue(reqItem.ProductId, out var product))
+            {
+                throw DomainException.NotFound("PRODUCT_NOT_FOUND", $"Product '{reqItem.ProductId}' was not found.");
+            }
+
+            if (!product.IsActive)
+            {
+                throw DomainException.Conflict("PRODUCT_INACTIVE", $"Product '{product.Sku}' is not active.");
+            }
+        }
+
+        var distinctCurrencies = productsById.Values.Select(p => p.Currency).Distinct(StringComparer.Ordinal).ToList();
+        if (distinctCurrencies.Count > 1)
+        {
+            throw DomainException.Unprocessable(
+                "MIXED_CURRENCIES",
+                $"Cannot mix currencies ({string.Join(", ", distinctCurrencies)}) in a single order.");
+        }
+
+        foreach (var reqItem in sortedItems)
+        {
+            var product = productsById[reqItem.ProductId];
+            if (product.StockAvailable < reqItem.Quantity)
+            {
+                throw DomainException.Conflict(
+                    "INSUFFICIENT_STOCK",
+                    $"Insufficient stock for SKU '{product.Sku}': requested {reqItem.Quantity}, available {product.StockAvailable}.");
+            }
+        }
+
+        return distinctCurrencies[0];
+    }
+
+    private async Task EmitPostCommitTransitionAsync(
+        Order order,
+        string previousStatus,
+        IReadOnlyList<StockUpdatedEventDto> stockNotifications,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
         _outboxSignal.Signal();
 
         await _realtimeNotifier.NotifyOrderStatusChangedAsync(
             new OrderStatusChangedEventDto(order.Id, order.UserId, previousStatus, order.Status, now),
             cancellationToken);
 
+        await EmitStockUpdatesAsync(stockNotifications, cancellationToken);
+    }
+
+    private async Task EmitStockUpdatesAsync(
+        IReadOnlyList<StockUpdatedEventDto> stockNotifications,
+        CancellationToken cancellationToken)
+    {
         foreach (var stockNotification in stockNotifications)
         {
             await _realtimeNotifier.NotifyStockUpdatedAsync(stockNotification, cancellationToken);
         }
-
-        return MapOrder(order);
     }
+
+    private static StockUpdatedEventDto BuildStockUpdatedEvent(Product product, DateTimeOffset now) =>
+        new(product.Id, product.Sku, product.StockTotal, product.StockAvailable, product.StockReserved, now);
+
+    private static bool IsOperatorOrAdmin(string role) =>
+        string.Equals(role, UserRoles.Operator, StringComparison.Ordinal) ||
+        string.Equals(role, UserRoles.Admin, StringComparison.Ordinal);
 
     private static void EnsureOrderAccess(Order order, Guid actorUserId, string actorRole)
     {
-        if (order.UserId == actorUserId)
+        if (order.UserId != actorUserId && !IsOperatorOrAdmin(actorRole))
         {
-            return;
+            throw DomainException.Forbidden("FORBIDDEN", "You do not have permission to access this order.");
         }
-
-        if (string.Equals(actorRole, UserRoles.Operator, StringComparison.Ordinal) ||
-            string.Equals(actorRole, UserRoles.Admin, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        throw DomainException.Forbidden("FORBIDDEN", "You do not have permission to access this order.");
     }
 
-    private static OutboxMessage CreateStatusChangedOutbox(
+    private static OutboxMessage BuildOrderCreatedOutbox(
+        Order order,
+        IReadOnlyList<OrderItemEventDto> eventItems,
+        string correlationId,
+        DateTimeOffset now)
+    {
+        var outboxId = Guid.NewGuid();
+        var effectiveCorrelationId = string.IsNullOrWhiteSpace(correlationId) ? outboxId.ToString("N") : correlationId;
+        var evt = new OrderCreatedIntegrationEvent(
+            outboxId,
+            order.Id,
+            order.UserId,
+            order.Status,
+            order.Currency,
+            order.TotalAmount,
+            order.AutoFulfill,
+            effectiveCorrelationId,
+            now,
+            eventItems);
+
+        return new OutboxMessage
+        {
+            Id = outboxId,
+            EventType = "OrderCreated",
+            RoutingKey = MessagingTopology.OrderCreatedRoutingKey,
+            AggregateId = order.Id,
+            Payload = JsonSerializer.Serialize(evt, OrderPulseJson.SerializerOptions),
+            CorrelationId = effectiveCorrelationId,
+            CreatedAt = now,
+            RetryCount = 0
+        };
+    }
+
+    private static OutboxMessage BuildStatusChangedOutbox(
         Order order,
         string previousStatus,
         string newStatus,
@@ -576,19 +507,6 @@ public sealed class OrderService
             CreatedAt = now,
             RetryCount = 0
         };
-    }
-
-    private static string ComputeCanonicalRequestHash(IReadOnlyList<CreateOrderItemRequest> sortedItems, bool autoFulfill)
-    {
-        var sb = new StringBuilder();
-        sb.Append("auto_fulfill=").Append(autoFulfill ? '1' : '0');
-        foreach (var item in sortedItems)
-        {
-            sb.Append('|').Append(item.ProductId.ToString("D")).Append(':').Append(item.Quantity);
-        }
-
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
-        return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
     public static OrderResponse MapOrder(Order order)

@@ -10,6 +10,7 @@ public static class FulfillmentServiceCollectionExtensions
     public static IServiceCollection AddFulfillmentCore(this IServiceCollection services, string connectionString)
     {
         services.AddSingleton(new FulfillmentDataSource(connectionString));
+        services.AddSingleton<FulfillmentTransactionProcessor>();
         services.AddSingleton<IOutboxWakeupSignal, OutboxWakeupSignal>();
         services.AddHttpClient<IWebhookDispatcher, WebhookDispatcher>(client =>
         {

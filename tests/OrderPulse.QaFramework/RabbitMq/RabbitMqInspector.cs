@@ -1,5 +1,5 @@
-using System.Diagnostics;
 using System.Text;
+using OrderPulse.QaFramework.Polling;
 using RabbitMQ.Client;
 
 namespace OrderPulse.QaFramework.RabbitMq;
@@ -86,13 +86,16 @@ public sealed class RabbitMqInspector : IAsyncDisposable
     {
         var conn = await GetConnectionAsync(ct);
         await using var channel = await conn.CreateChannelAsync(cancellationToken: ct);
-        var sw = Stopwatch.StartNew();
 
-        while (sw.Elapsed < timeout)
-        {
-            var result = await channel.BasicGetAsync(FulfillmentDlq, autoAck: false, ct);
-            if (result is not null)
+        return await BoundedPoller.WaitForAsync(
+            async token =>
             {
+                var result = await channel.BasicGetAsync(FulfillmentDlq, autoAck: false, token);
+                if (result is null)
+                {
+                    return (false, (DlqCapturedMessage?)null);
+                }
+
                 var captured = new DlqCapturedMessage(
                     result.BasicProperties.MessageId,
                     result.RoutingKey,
@@ -100,17 +103,17 @@ public sealed class RabbitMqInspector : IAsyncDisposable
 
                 if (predicate(captured))
                 {
-                    await channel.BasicAckAsync(result.DeliveryTag, multiple: false, ct);
-                    return captured;
+                    await channel.BasicAckAsync(result.DeliveryTag, multiple: false, token);
+                    return (true, captured);
                 }
 
-                await channel.BasicNackAsync(result.DeliveryTag, multiple: false, requeue: true, ct);
-            }
-
-            await Task.Delay(TimeSpan.FromMilliseconds(35), ct);
-        }
-
-        throw new TimeoutException($"Timed out after {timeout.TotalSeconds:0.##}s waiting for matching message in '{FulfillmentDlq}'.");
+                await channel.BasicNackAsync(result.DeliveryTag, multiple: false, requeue: true, token);
+                return (false, (DlqCapturedMessage?)null);
+            },
+            timeout,
+            TimeSpan.FromMilliseconds(35),
+            () => $"Timed out after {timeout.TotalSeconds:0.##}s waiting for matching message in '{FulfillmentDlq}'.",
+            ct);
     }
 
     private async Task<IConnection> GetConnectionAsync(CancellationToken ct)

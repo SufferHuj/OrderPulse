@@ -3,8 +3,6 @@ using System.Text.Json;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Npgsql;
-using NpgsqlTypes;
 using OrderPulse.Fulfillment.Contracts;
 using OrderPulse.Fulfillment.Messaging;
 using OrderPulse.Fulfillment.Options;
@@ -19,7 +17,7 @@ public sealed record FulfillmentDataSource(string ConnectionString);
 
 public sealed class FulfillmentConsumerHostedService : BackgroundService
 {
-    private readonly FulfillmentDataSource _dataSource;
+    private readonly FulfillmentTransactionProcessor _processor;
     private readonly IOptions<RabbitMqOptions> _rabbitOptions;
     private readonly IOptionsMonitor<FulfillmentOptions> _fulfillmentOptions;
     private readonly IOrderRealtimeNotifier _realtimeNotifier;
@@ -28,7 +26,7 @@ public sealed class FulfillmentConsumerHostedService : BackgroundService
     private readonly ILogger<FulfillmentConsumerHostedService> _logger;
 
     public FulfillmentConsumerHostedService(
-        FulfillmentDataSource dataSource,
+        FulfillmentTransactionProcessor processor,
         IOptions<RabbitMqOptions> rabbitOptions,
         IOptionsMonitor<FulfillmentOptions> fulfillmentOptions,
         IOrderRealtimeNotifier realtimeNotifier,
@@ -36,7 +34,7 @@ public sealed class FulfillmentConsumerHostedService : BackgroundService
         IOutboxWakeupSignal outboxSignal,
         ILogger<FulfillmentConsumerHostedService> logger)
     {
-        _dataSource = dataSource;
+        _processor = processor;
         _rabbitOptions = rabbitOptions;
         _fulfillmentOptions = fulfillmentOptions;
         _realtimeNotifier = realtimeNotifier;
@@ -61,10 +59,7 @@ public sealed class FulfillmentConsumerHostedService : BackgroundService
                 await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 10, global: false, cancellationToken: stoppingToken);
 
                 var consumer = new AsyncEventingBasicConsumer(channel);
-                consumer.ReceivedAsync += async (_, ea) =>
-                {
-                    await HandleDeliveryAsync(channel, ea, stoppingToken);
-                };
+                consumer.ReceivedAsync += (_, ea) => HandleDeliveryAsync(channel, ea, stoppingToken);
 
                 await channel.BasicConsumeAsync(
                     queue: MessagingTopology.FulfillmentQueue,
@@ -86,33 +81,7 @@ public sealed class FulfillmentConsumerHostedService : BackgroundService
             }
             finally
             {
-                if (channel is not null)
-                {
-                    try
-                    {
-                        await channel.CloseAsync(CancellationToken.None);
-                    }
-                    catch
-                    {
-                        // Ignore cleanup errors during shutdown.
-                    }
-
-                    await channel.DisposeAsync();
-                }
-
-                if (connection is not null)
-                {
-                    try
-                    {
-                        await connection.CloseAsync(CancellationToken.None);
-                    }
-                    catch
-                    {
-                        // Ignore cleanup errors during shutdown.
-                    }
-
-                    await connection.DisposeAsync();
-                }
+                await RabbitMqTopologyInitializer.SafeDisposeAsync(channel, connection);
             }
         }
     }
@@ -130,35 +99,9 @@ public sealed class FulfillmentConsumerHostedService : BackgroundService
             return;
         }
 
-        OrderCreatedIntegrationEvent? createdEvt = null;
-        OrderStatusChangedIntegrationEvent? statusEvt = null;
-
-        try
+        if (!TryDeserializeEvent(routingKey, rawBody, out var createdEvt, out var statusEvt, out var parseError))
         {
-            if (string.Equals(routingKey, MessagingTopology.OrderCreatedRoutingKey, StringComparison.Ordinal))
-            {
-                createdEvt = JsonSerializer.Deserialize<OrderCreatedIntegrationEvent>(rawBody, OrderPulseJson.SerializerOptions);
-                if (createdEvt is null || createdEvt.OrderId == Guid.Empty)
-                {
-                    throw new JsonException("Invalid OrderCreated payload.");
-                }
-            }
-            else if (string.Equals(routingKey, MessagingTopology.OrderStatusChangedRoutingKey, StringComparison.Ordinal))
-            {
-                statusEvt = JsonSerializer.Deserialize<OrderStatusChangedIntegrationEvent>(rawBody, OrderPulseJson.SerializerOptions);
-                if (statusEvt is null || statusEvt.OrderId == Guid.Empty || string.IsNullOrWhiteSpace(statusEvt.NewStatus))
-                {
-                    throw new JsonException("Invalid OrderStatusChanged payload.");
-                }
-            }
-            else
-            {
-                throw new JsonException($"Unsupported routing key '{routingKey}'.");
-            }
-        }
-        catch (JsonException ex)
-        {
-            _logger.LogWarning(ex, "Poison message {MessageId} on {RoutingKey}; routing to DLQ.", messageId, routingKey);
+            _logger.LogWarning("Poison message {MessageId} on {RoutingKey} ({Error}); routing to DLQ.", messageId, routingKey, parseError);
             await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: false, cancellationToken);
             return;
         }
@@ -171,28 +114,17 @@ public sealed class FulfillmentConsumerHostedService : BackgroundService
 
         try
         {
-            var result = await ProcessTransactionalAsync(messageId, createdEvt, statusEvt, cancellationToken);
-            if (!result.AlreadyProcessed)
+            var outcome = await _processor.ProcessAsync(messageId, createdEvt, statusEvt, cancellationToken);
+            if (!outcome.AlreadyProcessed)
             {
-                if (result.StatusChangedNotification is not null)
-                {
-                    _outboxSignal.Signal();
-                    await _realtimeNotifier.NotifyOrderStatusChangedAsync(result.StatusChangedNotification, cancellationToken);
-                }
-
-                foreach (var stockNotification in result.StockNotifications)
-                {
-                    await _realtimeNotifier.NotifyStockUpdatedAsync(stockNotification, cancellationToken);
-                }
-
-                await _webhookDispatcher.DispatchAsync(routingKey, messageId, rawBody, cancellationToken);
+                await EmitPostCommitSideEffectsAsync(outcome, routingKey, messageId, rawBody, cancellationToken);
             }
 
             await channel.BasicAckAsync(ea.DeliveryTag, multiple: false, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // Host is stopping; allow broker to redeliver unacked message.
+            // Host is stopping; let RabbitMQ redeliver the unacked message.
         }
         catch (Exception ex)
         {
@@ -202,315 +134,72 @@ public sealed class FulfillmentConsumerHostedService : BackgroundService
         }
     }
 
-    private async Task<ProcessOutcome> ProcessTransactionalAsync(
+    private async Task EmitPostCommitSideEffectsAsync(
+        FulfillmentProcessOutcome outcome,
+        string routingKey,
         Guid messageId,
-        OrderCreatedIntegrationEvent? createdEvt,
-        OrderStatusChangedIntegrationEvent? statusEvt,
+        string rawBody,
         CancellationToken cancellationToken)
     {
-        await using var conn = new NpgsqlConnection(_dataSource.ConnectionString);
-        await conn.OpenAsync(cancellationToken);
-        await using var tx = await conn.BeginTransactionAsync(cancellationToken);
-
-        var now = DateTimeOffset.UtcNow;
-
-        await using (var dedupCmd = new NpgsqlCommand(
-            """
-            INSERT INTO processed_messages (message_id, consumer_name, processed_at)
-            VALUES (@mid, @consumer, @now)
-            ON CONFLICT (message_id, consumer_name) DO NOTHING;
-            """,
-            conn,
-            tx))
+        if (outcome.StatusChangedNotification is not null)
         {
-            dedupCmd.Parameters.AddWithValue("mid", messageId);
-            dedupCmd.Parameters.AddWithValue("consumer", MessagingTopology.ConsumerName);
-            dedupCmd.Parameters.AddWithValue("now", now);
-
-            var inserted = await dedupCmd.ExecuteNonQueryAsync(cancellationToken);
-            if (inserted == 0)
-            {
-                await tx.RollbackAsync(cancellationToken);
-                return new ProcessOutcome(true, null, Array.Empty<StockUpdatedEventDto>());
-            }
+            _outboxSignal.Signal();
+            await _realtimeNotifier.NotifyOrderStatusChangedAsync(outcome.StatusChangedNotification, cancellationToken);
         }
 
-        OrderStatusChangedEventDto? statusNotification = null;
-        var stockNotifications = new List<StockUpdatedEventDto>();
-
-        if (createdEvt is not null && createdEvt.AutoFulfill)
+        foreach (var stockNotification in outcome.StockNotifications)
         {
-            statusNotification = await TryAdvanceReservedToPackedAsync(
-                conn,
-                tx,
-                createdEvt.OrderId,
-                createdEvt.CorrelationId,
-                now,
-                cancellationToken);
-        }
-        else if (statusEvt is not null &&
-                 statusEvt.AutoFulfill &&
-                 string.Equals(statusEvt.NewStatus, "Packed", StringComparison.Ordinal))
-        {
-            (statusNotification, stockNotifications) = await TryAdvancePackedToShippedAsync(
-                conn,
-                tx,
-                statusEvt.OrderId,
-                statusEvt.CorrelationId,
-                now,
-                cancellationToken);
+            await _realtimeNotifier.NotifyStockUpdatedAsync(stockNotification, cancellationToken);
         }
 
-        await tx.CommitAsync(cancellationToken);
-        return new ProcessOutcome(false, statusNotification, stockNotifications);
+        await _webhookDispatcher.DispatchAsync(routingKey, messageId, rawBody, cancellationToken);
     }
 
-    private static async Task<OrderStatusChangedEventDto?> TryAdvanceReservedToPackedAsync(
-        NpgsqlConnection conn,
-        NpgsqlTransaction tx,
-        Guid orderId,
-        string correlationId,
-        DateTimeOffset now,
-        CancellationToken cancellationToken)
+    private static bool TryDeserializeEvent(
+        string routingKey,
+        string rawBody,
+        out OrderCreatedIntegrationEvent? createdEvt,
+        out OrderStatusChangedIntegrationEvent? statusEvt,
+        out string? error)
     {
-        Guid userId;
-        string currentStatus;
-        bool autoFulfill;
+        createdEvt = null;
+        statusEvt = null;
+        error = null;
 
-        await using (var lockOrderCmd = new NpgsqlCommand(
-            "SELECT user_id, status, auto_fulfill FROM orders WHERE id = @oid FOR UPDATE;",
-            conn,
-            tx))
+        try
         {
-            lockOrderCmd.Parameters.AddWithValue("oid", orderId);
-            await using var reader = await lockOrderCmd.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken))
+            if (string.Equals(routingKey, MessagingTopology.OrderCreatedRoutingKey, StringComparison.Ordinal))
             {
-                return null;
+                createdEvt = JsonSerializer.Deserialize<OrderCreatedIntegrationEvent>(rawBody, OrderPulseJson.SerializerOptions);
+                if (createdEvt is null || createdEvt.OrderId == Guid.Empty)
+                {
+                    error = "Invalid OrderCreated payload.";
+                    return false;
+                }
+
+                return true;
             }
 
-            userId = reader.GetGuid(0);
-            currentStatus = reader.GetString(1);
-            autoFulfill = reader.GetBoolean(2);
-        }
-
-        if (!autoFulfill || !string.Equals(currentStatus, "Reserved", StringComparison.Ordinal))
-        {
-            return null;
-        }
-
-        await using (var updateCmd = new NpgsqlCommand(
-            "UPDATE orders SET status = 'Packed', updated_at = @now WHERE id = @oid;",
-            conn,
-            tx))
-        {
-            updateCmd.Parameters.AddWithValue("now", now);
-            updateCmd.Parameters.AddWithValue("oid", orderId);
-            await updateCmd.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        await InsertStatusChangedOutboxAsync(
-            conn,
-            tx,
-            orderId,
-            userId,
-            previousStatus: "Reserved",
-            newStatus: "Packed",
-            autoFulfill: true,
-            correlationId: correlationId,
-            now: now,
-            cancellationToken: cancellationToken);
-
-        return new OrderStatusChangedEventDto(orderId, userId, "Reserved", "Packed", now);
-    }
-
-    private static async Task<(OrderStatusChangedEventDto? StatusEvt, List<StockUpdatedEventDto> StockEvts)> TryAdvancePackedToShippedAsync(
-        NpgsqlConnection conn,
-        NpgsqlTransaction tx,
-        Guid orderId,
-        string correlationId,
-        DateTimeOffset now,
-        CancellationToken cancellationToken)
-    {
-        var stockUpdates = new List<StockUpdatedEventDto>();
-        Guid userId;
-        string currentStatus;
-        bool autoFulfill;
-
-        await using (var lockOrderCmd = new NpgsqlCommand(
-            "SELECT user_id, status, auto_fulfill FROM orders WHERE id = @oid FOR UPDATE;",
-            conn,
-            tx))
-        {
-            lockOrderCmd.Parameters.AddWithValue("oid", orderId);
-            await using var reader = await lockOrderCmd.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken))
+            if (string.Equals(routingKey, MessagingTopology.OrderStatusChangedRoutingKey, StringComparison.Ordinal))
             {
-                return (null, stockUpdates);
+                statusEvt = JsonSerializer.Deserialize<OrderStatusChangedIntegrationEvent>(rawBody, OrderPulseJson.SerializerOptions);
+                if (statusEvt is null || statusEvt.OrderId == Guid.Empty || string.IsNullOrWhiteSpace(statusEvt.NewStatus))
+                {
+                    error = "Invalid OrderStatusChanged payload.";
+                    return false;
+                }
+
+                return true;
             }
 
-            userId = reader.GetGuid(0);
-            currentStatus = reader.GetString(1);
-            autoFulfill = reader.GetBoolean(2);
+            error = $"Unsupported routing key '{routingKey}'.";
+            return false;
         }
-
-        if (!autoFulfill || !string.Equals(currentStatus, "Packed", StringComparison.Ordinal))
+        catch (JsonException ex)
         {
-            return (null, stockUpdates);
+            error = ex.Message;
+            return false;
         }
-
-        var itemQuantities = new Dictionary<Guid, int>();
-        await using (var itemsCmd = new NpgsqlCommand(
-            "SELECT product_id, quantity FROM order_items WHERE order_id = @oid ORDER BY product_id ASC;",
-            conn,
-            tx))
-        {
-            itemsCmd.Parameters.AddWithValue("oid", orderId);
-            await using var reader = await itemsCmd.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                itemQuantities[reader.GetGuid(0)] = reader.GetInt32(1);
-            }
-        }
-
-        var productIds = itemQuantities.Keys.ToArray();
-        var lockedProducts = new List<(Guid Id, string Sku, int Total, int Available, int Reserved)>();
-
-        await using (var lockProductsCmd = new NpgsqlCommand(
-            """
-            SELECT id, sku, stock_total, stock_available, stock_reserved
-            FROM products
-            WHERE id = ANY(@pids)
-            ORDER BY id ASC
-            FOR UPDATE;
-            """,
-            conn,
-            tx))
-        {
-            lockProductsCmd.Parameters.Add(new NpgsqlParameter("pids", NpgsqlDbType.Array | NpgsqlDbType.Uuid)
-            {
-                Value = productIds
-            });
-
-            await using var reader = await lockProductsCmd.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                lockedProducts.Add((
-                    reader.GetGuid(0),
-                    reader.GetString(1),
-                    reader.GetInt32(2),
-                    reader.GetInt32(3),
-                    reader.GetInt32(4)));
-            }
-        }
-
-        foreach (var product in lockedProducts)
-        {
-            var qty = itemQuantities[product.Id];
-            var newReserved = product.Reserved - qty;
-            var newTotal = product.Total - qty;
-
-            await using var updateProductCmd = new NpgsqlCommand(
-                """
-                UPDATE products
-                SET stock_reserved = @reserved,
-                    stock_total = @total,
-                    updated_at = @now
-                WHERE id = @pid;
-                """,
-                conn,
-                tx);
-            updateProductCmd.Parameters.AddWithValue("reserved", newReserved);
-            updateProductCmd.Parameters.AddWithValue("total", newTotal);
-            updateProductCmd.Parameters.AddWithValue("now", now);
-            updateProductCmd.Parameters.AddWithValue("pid", product.Id);
-            await updateProductCmd.ExecuteNonQueryAsync(cancellationToken);
-
-            stockUpdates.Add(new StockUpdatedEventDto(
-                product.Id,
-                product.Sku,
-                newTotal,
-                product.Available,
-                newReserved,
-                now));
-        }
-
-        await using (var commitResCmd = new NpgsqlCommand(
-            "UPDATE inventory_reservations SET status = 'Committed', updated_at = @now WHERE order_id = @oid;",
-            conn,
-            tx))
-        {
-            commitResCmd.Parameters.AddWithValue("now", now);
-            commitResCmd.Parameters.AddWithValue("oid", orderId);
-            await commitResCmd.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        await using (var shipOrderCmd = new NpgsqlCommand(
-            "UPDATE orders SET status = 'Shipped', updated_at = @now WHERE id = @oid;",
-            conn,
-            tx))
-        {
-            shipOrderCmd.Parameters.AddWithValue("now", now);
-            shipOrderCmd.Parameters.AddWithValue("oid", orderId);
-            await shipOrderCmd.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        await InsertStatusChangedOutboxAsync(
-            conn,
-            tx,
-            orderId,
-            userId,
-            previousStatus: "Packed",
-            newStatus: "Shipped",
-            autoFulfill: true,
-            correlationId: correlationId,
-            now: now,
-            cancellationToken: cancellationToken);
-
-        return (new OrderStatusChangedEventDto(orderId, userId, "Packed", "Shipped", now), stockUpdates);
-    }
-
-    private static async Task InsertStatusChangedOutboxAsync(
-        NpgsqlConnection conn,
-        NpgsqlTransaction tx,
-        Guid orderId,
-        Guid userId,
-        string previousStatus,
-        string newStatus,
-        bool autoFulfill,
-        string correlationId,
-        DateTimeOffset now,
-        CancellationToken cancellationToken)
-    {
-        var outboxId = Guid.NewGuid();
-        var evt = new OrderStatusChangedIntegrationEvent(
-            outboxId,
-            orderId,
-            userId,
-            previousStatus,
-            newStatus,
-            autoFulfill,
-            string.IsNullOrWhiteSpace(correlationId) ? outboxId.ToString("N") : correlationId,
-            now);
-
-        var payloadJson = JsonSerializer.Serialize(evt, OrderPulseJson.SerializerOptions);
-
-        await using var outboxCmd = new NpgsqlCommand(
-            """
-            INSERT INTO outbox_messages (id, event_type, routing_key, aggregate_id, payload, correlation_id, created_at, retry_count)
-            VALUES (@id, @etype, @rkey, @agg, @payload::jsonb, @corr, @now, 0);
-            """,
-            conn,
-            tx);
-
-        outboxCmd.Parameters.AddWithValue("id", outboxId);
-        outboxCmd.Parameters.AddWithValue("etype", "OrderStatusChanged");
-        outboxCmd.Parameters.AddWithValue("rkey", MessagingTopology.OrderStatusChangedRoutingKey);
-        outboxCmd.Parameters.AddWithValue("agg", orderId);
-        outboxCmd.Parameters.AddWithValue("payload", payloadJson);
-        outboxCmd.Parameters.AddWithValue("corr", evt.CorrelationId);
-        outboxCmd.Parameters.AddWithValue("now", now);
-        await outboxCmd.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private static async Task SafeDelayAsync(TimeSpan delay, CancellationToken cancellationToken)
@@ -524,9 +213,4 @@ public sealed class FulfillmentConsumerHostedService : BackgroundService
             // Ignore cancellation during backoff.
         }
     }
-
-    private sealed record ProcessOutcome(
-        bool AlreadyProcessed,
-        OrderStatusChangedEventDto? StatusChangedNotification,
-        IReadOnlyList<StockUpdatedEventDto> StockNotifications);
 }

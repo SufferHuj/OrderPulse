@@ -1,6 +1,6 @@
-using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using OrderPulse.QaFramework.Polling;
 using OrderPulse.QaFramework.Security;
 using WireMock.RequestBuilders;
 using WireMock.ResponseBuilders;
@@ -125,26 +125,21 @@ public sealed class WebhookMockServer : IDisposable
         return list;
     }
 
-    public async Task<CapturedWebhook> WaitForWebhookAsync(
+    public Task<CapturedWebhook> WaitForWebhookAsync(
         Func<CapturedWebhook, bool> predicate,
         TimeSpan timeout,
         CancellationToken ct = default)
     {
-        var sw = Stopwatch.StartNew();
-        while (sw.Elapsed < timeout)
-        {
-            var match = GetCapturedWebhooks().FirstOrDefault(predicate);
-            if (match is not null)
+        return BoundedPoller.WaitForAsync(
+            _ =>
             {
-                return match;
-            }
-
-            await Task.Delay(TimeSpan.FromMilliseconds(25), ct);
-        }
-
-        var count = GetCapturedWebhooks().Count;
-        throw new TimeoutException(
-            _masker.MaskText($"Timed out after {timeout.TotalSeconds:0.##}s waiting for matching webhook (captured={count})."));
+                var match = GetCapturedWebhooks().FirstOrDefault(predicate);
+                return Task.FromResult((match is not null, match));
+            },
+            timeout,
+            TimeSpan.FromMilliseconds(25),
+            () => _masker.MaskText($"Timed out after {timeout.TotalSeconds:0.##}s waiting for matching webhook (captured={GetCapturedWebhooks().Count})."),
+            ct);
     }
 
     public static bool VerifyHmacSignature(CapturedWebhook webhook, string signingSecret)

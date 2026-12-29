@@ -74,4 +74,35 @@ public static class RabbitMqTopologyInitializer
             arguments: null,
             cancellationToken: cancellationToken);
     }
+
+    public static async ValueTask SafeDisposeAsync(IChannel? channel, IConnection? connection)
+    {
+        if (channel is not null)
+        {
+            try
+            {
+                await channel.CloseAsync(CancellationToken.None);
+            }
+            catch
+            {
+                // Ignore channel close errors during reconnect/shutdown.
+            }
+
+            await channel.DisposeAsync();
+        }
+
+        if (connection is not null)
+        {
+            try
+            {
+                await connection.CloseAsync(CancellationToken.None);
+            }
+            catch
+            {
+                // Ignore connection close errors during reconnect/shutdown.
+            }
+
+            await connection.DisposeAsync();
+        }
+    }
 }

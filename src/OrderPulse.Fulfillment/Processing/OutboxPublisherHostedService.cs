@@ -103,33 +103,7 @@ public sealed class OutboxPublisherHostedService : BackgroundService
             }
             finally
             {
-                if (channel is not null)
-                {
-                    try
-                    {
-                        await channel.CloseAsync(CancellationToken.None);
-                    }
-                    catch
-                    {
-                        // Ignore shutdown cleanup errors.
-                    }
-
-                    await channel.DisposeAsync();
-                }
-
-                if (connection is not null)
-                {
-                    try
-                    {
-                        await connection.CloseAsync(CancellationToken.None);
-                    }
-                    catch
-                    {
-                        // Ignore shutdown cleanup errors.
-                    }
-
-                    await connection.DisposeAsync();
-                }
+                await RabbitMqTopologyInitializer.SafeDisposeAsync(channel, connection);
             }
         }
     }
