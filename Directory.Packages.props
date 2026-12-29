@@ -1,4 +1,4 @@
-﻿<Project>
+<Project>
   <ItemGroup>
     <!-- ASP.NET Core, Auth, OpenAPI, gRPC, Hosting -->
     <PackageVersion Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="8.0.34" />
@@ -29,11 +29,18 @@
     <PackageVersion Include="FluentValidation" Version="11.11.0" />
     <PackageVersion Include="NJsonSchema" Version="11.6.2" />
     <PackageVersion Include="Microsoft.OpenApi.Readers" Version="1.6.31" />
-    <PackageVersion Include="WireMock.Net" Version="1.25.0" />
+    <PackageVersion Include="WireMock.Net.Minimal" Version="1.25.0" />
     <PackageVersion Include="Bogus" Version="35.6.5" />
     <PackageVersion Include="Microsoft.Playwright" Version="1.51.0" />
     <PackageVersion Include="Testcontainers.PostgreSql" Version="4.17.0" />
     <PackageVersion Include="Testcontainers.RabbitMq" Version="4.17.0" />
+
+    <!-- Transitive Security Pins (0 GHSA advisories across all 13 projects with NuGetAuditMode=all) -->
+    <PackageVersion Include="Scriban.Signed" Version="7.7.0" />
+    <PackageVersion Include="System.Net.Http" Version="4.3.4" />
+    <PackageVersion Include="System.Security.Cryptography.X509Certificates" Version="4.3.2" />
+    <PackageVersion Include="System.Text.Json" Version="9.0.7" />
+    <PackageVersion Include="YamlDotNet" Version="18.1.2" />
 
     <!-- Load Testing, Allure Reporting & Code Coverage -->
     <PackageVersion Include="NBomber" Version="6.7.1" />

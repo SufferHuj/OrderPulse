@@ -25,6 +25,6 @@
     <PackageReference Include="NJsonSchema" />
     <PackageReference Include="Npgsql" />
     <PackageReference Include="RabbitMQ.Client" />
-    <PackageReference Include="WireMock.Net" />
+    <PackageReference Include="WireMock.Net.Minimal" />
   </ItemGroup>
 </Project>
