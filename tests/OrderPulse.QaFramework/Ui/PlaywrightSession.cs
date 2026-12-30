@@ -124,7 +124,7 @@ public sealed class PlaywrightSession : IAsyncDisposable
 
                 try
                 {
-                    // IMPORTANT: Save raw Playwright trace OUTSIDE public allure-results to prevent secret leakage!
+                    // Save raw Playwright trace outside public allure-results to prevent secret leakage.
                     Directory.CreateDirectory(_settings.PlaywrightTracesDirectory);
                     var tracePath = Path.Combine(
                         _settings.PlaywrightTracesDirectory,

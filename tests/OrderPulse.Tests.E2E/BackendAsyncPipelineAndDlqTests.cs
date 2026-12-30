@@ -138,7 +138,7 @@ public sealed class BackendAsyncPipelineAndDlqTests
             status = "Reserved",
             currency = "USD",
             total_amount = 99.00m,
-            auto_fulfill = true, // Even if mutated to true in duplicate, processed_messages must block re-execution!
+            auto_fulfill = true, // Mutated payload must still be blocked by processed_messages deduplication.
             correlation_id = "dup-check",
             occurred_at = DateTimeOffset.UtcNow,
             items = Array.Empty<object>()
@@ -146,7 +146,7 @@ public sealed class BackendAsyncPipelineAndDlqTests
 
         await inspector.PublishRawEventAsync("order.created", outbox.Id.ToString("D"), syntheticDuplicateJson);
 
-        // Publish a poison JSON message right after; once poison reaches DLQ, consumer has definitely processed the duplicate ahead of it!
+        // Publish a poison JSON message right after; once it reaches DLQ, the preceding duplicate has been processed.
         var poisonMessageId = Guid.NewGuid().ToString("D");
         await inspector.PublishRawEventAsync("order.created", poisonMessageId, "{corrupted-json-payload-not-valid");
 
@@ -156,7 +156,7 @@ public sealed class BackendAsyncPipelineAndDlqTests
 
         dlqCaptured.RawBody.Should().Contain("corrupted-json-payload");
 
-        // Verify the duplicate ahead of the poison message did NOT advance the order or trigger another webhook!
+        // Verify the duplicate did not advance the order or trigger another webhook.
         var dbOrder = await _env.DbVerifier.GetOrderSnapshotAsync(order.Id);
         dbOrder.Status.Should().Be("Reserved");
 

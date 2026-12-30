@@ -47,7 +47,7 @@ public sealed class StorefrontPlaywrightUiE2ETests
 
                 var orderId = await ordersPage.WaitForLatestOrderIdAsync();
 
-                // Live SignalR update without page reload!
+                // Verify live SignalR update without page reload.
                 await ordersPage.ExpectOrderStatusAsync(orderId, "Shipped", timeoutMs: 15_000);
 
                 var dbOrder = await _env.DbVerifier.AssertOrderTotalMatchesItemsAsync(orderId);

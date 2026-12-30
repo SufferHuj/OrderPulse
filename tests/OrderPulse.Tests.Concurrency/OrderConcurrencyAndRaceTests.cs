@@ -210,7 +210,7 @@ public sealed class OrderConcurrencyAndRaceTests
 
             evt.Status.Should().Be("Reserved");
 
-            // Post-commit guarantee: row must already exist and satisfy total_amount invariant in PostgreSQL!
+            // Post-commit guarantee: row must already exist and satisfy total_amount invariant in PostgreSQL.
             var snap = await _env.DbVerifier.AssertOrderTotalMatchesItemsAsync(orderId);
             snap.Status.Should().Be("Reserved");
         }

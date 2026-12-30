@@ -56,7 +56,7 @@ public sealed class AuthAndRbacApiTests
         var rotatedTokens = await anon.RefreshAsync(initialTokens.RefreshToken);
         rotatedTokens.RefreshToken.Should().NotBe(initialTokens.RefreshToken);
 
-        // 5. Refresh Token Reuse Detection: replaying old refresh token revokes ENTIRE token family!
+        // 5. Refresh token reuse detection: replaying an old refresh token revokes the entire token family.
         var (reuseProblem, _) = await anon.ExpectProblemAsync(
             HttpMethod.Post,
             "/api/v1/auth/refresh",
@@ -64,7 +64,7 @@ public sealed class AuthAndRbacApiTests
             HttpStatusCode.Unauthorized);
         reuseProblem.ErrorCode.Should().Be("REFRESH_TOKEN_REUSED");
 
-        // Even the newly rotated token in the same family must now be rejected!
+        // Newly rotated token in the same family must also be rejected.
         var (revokedFamilyProblem, _) = await anon.ExpectProblemAsync(
             HttpMethod.Post,
             "/api/v1/auth/refresh",
