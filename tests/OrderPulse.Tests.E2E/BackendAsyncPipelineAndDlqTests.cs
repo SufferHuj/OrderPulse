@@ -117,6 +117,15 @@ public sealed class BackendAsyncPipelineAndDlqTests
         var outbox = await _env.DbVerifier.WaitForOutboxPublishedAsync(order.Id, "OrderCreated", TimeSpan.FromSeconds(10));
         await _env.DbVerifier.WaitForMessageProcessedAsync(outbox.Id, TimeSpan.FromSeconds(10));
 
+        // Wait for the initial post-commit webhook delivery before snapshotting baseline count
+        // (processed_messages commits before WebhookDispatcher sends the HTTP POST).
+        if (_env.WebhookMock is not null)
+        {
+            await _env.WebhookMock.WaitForWebhookAsync(
+                w => w.DeliveryId == outbox.Id.ToString("D") && w.ResponseStatusCode == 200,
+                TimeSpan.FromSeconds(10));
+        }
+
         var webhooksBeforeDuplicate = _env.WebhookMock?.GetCapturedWebhooks()
             .Count(w => w.DeliveryId == outbox.Id.ToString("D")) ?? 0;
 
