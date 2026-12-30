@@ -1,8 +1,8 @@
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
-using OrderPulse.Api.Data.Entities;
 using OrderPulse.Api.Errors;
+using OrderPulse.Fulfillment.Contracts;
 
 namespace OrderPulse.Api.Endpoints;
 

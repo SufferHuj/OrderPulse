@@ -6,23 +6,29 @@ using OrderPulse.Api.Data.Entities;
 using OrderPulse.Api.Dtos;
 using OrderPulse.Api.Errors;
 using OrderPulse.Api.Security;
+using OrderPulse.Fulfillment.Contracts;
 
 namespace OrderPulse.Api.Services;
 
-public sealed class AuthService
+public sealed class AuthService : IAuthService
 {
     private readonly OrderPulseDbContext _db;
     private readonly IPasswordHasher _passwordHasher;
-    private readonly JwtTokenService _jwtService;
+    private readonly IJwtTokenService _jwtService;
+    private readonly TimeProvider _timeProvider;
+    private readonly Lazy<Task<string>> _dummyPasswordHash;
 
     public AuthService(
         OrderPulseDbContext db,
         IPasswordHasher passwordHasher,
-        JwtTokenService jwtService)
+        IJwtTokenService jwtService,
+        TimeProvider? timeProvider = null)
     {
         _db = db;
         _passwordHasher = passwordHasher;
         _jwtService = jwtService;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _dummyPasswordHash = new Lazy<Task<string>>(() => _passwordHasher.HashPasswordAsync("orderpulse-timing-guard-placeholder"));
     }
 
     public async Task<UserProfileResponse> RegisterAsync(RegisterRequest request, CancellationToken cancellationToken = default)
@@ -44,7 +50,7 @@ public sealed class AuthService
             PasswordHash = passwordHash,
             Role = UserRoles.Customer,
             IsActive = true,
-            CreatedAt = DateTimeOffset.UtcNow
+            CreatedAt = _timeProvider.GetUtcNow()
         };
 
         _db.Users.Add(user);
@@ -71,6 +77,8 @@ public sealed class AuthService
         var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == email, cancellationToken);
         if (user is null || !user.IsActive)
         {
+            var dummyHash = await _dummyPasswordHash.Value;
+            _ = await _passwordHasher.VerifyPasswordAsync(request.Password, dummyHash);
             throw DomainException.Unauthorized("INVALID_CREDENTIALS", "Invalid email or password.");
         }
 
@@ -80,7 +88,7 @@ public sealed class AuthService
             throw DomainException.Unauthorized("INVALID_CREDENTIALS", "Invalid email or password.");
         }
 
-        var now = DateTimeOffset.UtcNow;
+        var now = _timeProvider.GetUtcNow();
         var generated = _jwtService.IssueTokenPair(user.Id, user.Email, user.Role, now);
 
         _db.RefreshTokens.Add(new RefreshToken
@@ -111,7 +119,7 @@ public sealed class AuthService
         }
 
         var tokenHash = JwtTokenService.HashRefreshToken(request.RefreshToken);
-        var now = DateTimeOffset.UtcNow;
+        var now = _timeProvider.GetUtcNow();
 
         await using var tx = await _db.Database.BeginTransactionAsync(cancellationToken);
 
@@ -181,7 +189,7 @@ public sealed class AuthService
 
     public async Task LogoutAsync(Guid userId, string? rawRefreshToken, CancellationToken cancellationToken = default)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = _timeProvider.GetUtcNow();
         if (!string.IsNullOrWhiteSpace(rawRefreshToken))
         {
             var tokenHash = JwtTokenService.HashRefreshToken(rawRefreshToken);

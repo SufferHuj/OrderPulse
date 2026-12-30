@@ -17,6 +17,7 @@ public sealed class RabbitMqInspector : IAsyncDisposable
     public const string FulfillmentDlq = "orderpulse.fulfillment.dlq";
 
     private readonly ConnectionFactory _factory;
+    private readonly SemaphoreSlim _connectionLock = new(1, 1);
     private IConnection? _connection;
 
     public RabbitMqInspector(string host, int port, string userName, string password, string virtualHost = "/")
@@ -123,8 +124,26 @@ public sealed class RabbitMqInspector : IAsyncDisposable
             return _connection;
         }
 
-        _connection = await _factory.CreateConnectionAsync("orderpulse-qa-inspector", ct);
-        return _connection;
+        await _connectionLock.WaitAsync(ct);
+        try
+        {
+            if (_connection is { IsOpen: true })
+            {
+                return _connection;
+            }
+
+            if (_connection is not null)
+            {
+                await _connection.DisposeAsync();
+            }
+
+            _connection = await _factory.CreateConnectionAsync("orderpulse-qa-inspector", ct);
+            return _connection;
+        }
+        finally
+        {
+            _connectionLock.Release();
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -142,5 +161,7 @@ public sealed class RabbitMqInspector : IAsyncDisposable
 
             await _connection.DisposeAsync();
         }
+
+        _connectionLock.Dispose();
     }
 }

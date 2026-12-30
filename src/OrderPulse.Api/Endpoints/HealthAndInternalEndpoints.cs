@@ -66,6 +66,7 @@ internal static class HealthAndInternalEndpoints
     private static async Task<IResult> HandleHealthAsync(
         OrderPulseDbContext db,
         IOptions<RabbitMqOptions> rabbitOptions,
+        TimeProvider timeProvider,
         CancellationToken ct)
     {
         var pgStatus = "healthy";
@@ -101,7 +102,7 @@ internal static class HealthAndInternalEndpoints
             isHealthy ? "healthy" : "degraded",
             pgStatus,
             rmqStatus,
-            DateTimeOffset.UtcNow);
+            timeProvider.GetUtcNow());
 
         return isHealthy
             ? Results.Ok(payload)

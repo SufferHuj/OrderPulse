@@ -129,6 +129,11 @@ public static partial class AuditAllureCommand
             leaks.Add($"{sourceLabel}: Unmasked Authorization Bearer/Basic credential detected.");
         }
 
+        if (UnmaskedUrlUserInfoPattern().IsMatch(text))
+        {
+            leaks.Add($"{sourceLabel}: Unmasked URL embedded password detected.");
+        }
+
         foreach (var secret in secrets)
         {
             if (text.Contains(secret, StringComparison.Ordinal))
@@ -149,4 +154,7 @@ public static partial class AuditAllureCommand
 
     [GeneratedRegex(@"(?i)\b(Bearer|Basic)\s+(?!\*\*\*REDACTED\*\*\*)[A-Za-z0-9._~+/=-]{8,}", RegexOptions.Compiled)]
     private static partial Regex UnmaskedBearerPattern();
+
+    [GeneratedRegex(@"(?i)\b(?:https?|amqp|amqps|postgres|postgresql)://[^:/\s@]+:(?!\*\*\*REDACTED\*\*\*)[^@\s/]+@", RegexOptions.Compiled)]
+    private static partial Regex UnmaskedUrlUserInfoPattern();
 }

@@ -13,8 +13,6 @@ using RabbitMQ.Client.Events;
 
 namespace OrderPulse.Fulfillment.Processing;
 
-public sealed record FulfillmentDataSource(string ConnectionString);
-
 public sealed class FulfillmentConsumerHostedService : BackgroundService
 {
     private readonly FulfillmentTransactionProcessor _processor;

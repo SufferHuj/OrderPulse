@@ -12,20 +12,23 @@ namespace OrderPulse.Api.Services;
 
 public sealed record OrderCreationOutcome(OrderResponse Order, bool IsIdempotentReplay);
 
-public sealed class OrderService
+public sealed class OrderService : IOrderService
 {
     private readonly OrderPulseDbContext _db;
     private readonly IOrderRealtimeNotifier _realtimeNotifier;
     private readonly IOutboxWakeupSignal _outboxSignal;
+    private readonly TimeProvider _timeProvider;
 
     public OrderService(
         OrderPulseDbContext db,
         IOrderRealtimeNotifier realtimeNotifier,
-        IOutboxWakeupSignal outboxSignal)
+        IOutboxWakeupSignal outboxSignal,
+        TimeProvider? timeProvider = null)
     {
         _db = db;
         _realtimeNotifier = realtimeNotifier;
         _outboxSignal = outboxSignal;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public async Task<OrderCreationOutcome> CreateOrderAsync(
@@ -54,7 +57,7 @@ public sealed class OrderService
 
         var currency = ValidateProductsAndStockForOrder(sortedItems, productsById);
 
-        var now = DateTimeOffset.UtcNow;
+        var now = _timeProvider.GetUtcNow();
         var orderId = Guid.NewGuid();
         var totalAmount = 0m;
         var orderItems = new List<OrderItem>(sortedItems.Count);
@@ -206,7 +209,7 @@ public sealed class OrderService
         var productsById = await LockProductsInCanonicalOrderAsync(items.Select(i => i.ProductId).ToArray(), cancellationToken);
         var reservations = await _db.InventoryReservations.Where(r => r.OrderId == orderId).ToListAsync(cancellationToken);
 
-        var now = DateTimeOffset.UtcNow;
+        var now = _timeProvider.GetUtcNow();
         var previousStatus = order.Status;
         var stockNotifications = new List<StockUpdatedEventDto>(items.Count);
 
@@ -249,21 +252,17 @@ public sealed class OrderService
         var order = await LockOrderForUpdateAsync(orderId, cancellationToken);
         var items = await LoadOrderedItemsAsync(orderId, cancellationToken);
         var productIds = items.Select(i => i.ProductId).ToArray();
-        var now = DateTimeOffset.UtcNow;
+        var now = _timeProvider.GetUtcNow();
         var previousStatus = order.Status;
         var stockNotifications = new List<StockUpdatedEventDto>();
+        IReadOnlyDictionary<Guid, Product>? productLookup = null;
 
         if (string.Equals(order.Status, OrderStatuses.Reserved, StringComparison.Ordinal))
         {
-            var products = await _db.Products
+            productLookup = await _db.Products
                 .AsNoTracking()
                 .Where(p => productIds.Contains(p.Id))
                 .ToDictionaryAsync(p => p.Id, cancellationToken);
-
-            foreach (var item in items)
-            {
-                item.Product = products[item.ProductId];
-            }
 
             order.Status = OrderStatuses.Packed;
             order.UpdatedAt = now;
@@ -279,9 +278,10 @@ public sealed class OrderService
                 product.StockReserved -= item.Quantity;
                 product.StockTotal -= item.Quantity;
                 product.UpdatedAt = now;
-                item.Product = product;
                 stockNotifications.Add(BuildStockUpdatedEvent(product, now));
             }
+
+            productLookup = productsById;
 
             foreach (var reservation in reservations)
             {
@@ -304,7 +304,7 @@ public sealed class OrderService
         await tx.CommitAsync(cancellationToken);
 
         await EmitPostCommitTransitionAsync(order, previousStatus, stockNotifications, now, cancellationToken);
-        return MapOrder(order);
+        return MapOrder(order, productLookup);
     }
 
     private async Task<OrderResponse?> TryResolveIdempotentReplayAsync(
@@ -467,7 +467,7 @@ public sealed class OrderService
         return new OutboxMessage
         {
             Id = outboxId,
-            EventType = "OrderCreated",
+            EventType = OutboxEventTypes.OrderCreated,
             RoutingKey = MessagingTopology.OrderCreatedRoutingKey,
             AggregateId = order.Id,
             Payload = JsonSerializer.Serialize(evt, OrderPulseJson.SerializerOptions),
@@ -499,7 +499,7 @@ public sealed class OrderService
         return new OutboxMessage
         {
             Id = outboxId,
-            EventType = "OrderStatusChanged",
+            EventType = OutboxEventTypes.OrderStatusChanged,
             RoutingKey = MessagingTopology.OrderStatusChangedRoutingKey,
             AggregateId = order.Id,
             Payload = JsonSerializer.Serialize(evt, OrderPulseJson.SerializerOptions),
@@ -509,18 +509,30 @@ public sealed class OrderService
         };
     }
 
-    public static OrderResponse MapOrder(Order order)
+    public static OrderResponse MapOrder(Order order) => MapOrder(order, productLookup: null);
+
+    public static OrderResponse MapOrder(Order order, IReadOnlyDictionary<Guid, Product>? productLookup)
     {
         var items = order.Items
-            .OrderBy(i => i.Product?.Sku ?? i.ProductId.ToString("D"), StringComparer.Ordinal)
-            .Select(i => new OrderItemResponse(
-                i.Id,
-                i.ProductId,
-                i.Product?.Sku ?? string.Empty,
-                i.Product?.Name ?? string.Empty,
-                i.Quantity,
-                i.UnitPrice,
-                i.UnitPrice * i.Quantity))
+            .Select(i =>
+            {
+                var product = i.Product;
+                if (product is null && productLookup is not null)
+                {
+                    productLookup.TryGetValue(i.ProductId, out product);
+                }
+
+                return (Item: i, Product: product);
+            })
+            .OrderBy(x => x.Product?.Sku ?? x.Item.ProductId.ToString("D"), StringComparer.Ordinal)
+            .Select(x => new OrderItemResponse(
+                x.Item.Id,
+                x.Item.ProductId,
+                x.Product?.Sku ?? string.Empty,
+                x.Product?.Name ?? string.Empty,
+                x.Item.Quantity,
+                x.Item.UnitPrice,
+                x.Item.UnitPrice * x.Item.Quantity))
             .ToList();
 
         return new OrderResponse(

@@ -9,15 +9,20 @@ using OrderPulse.Fulfillment.Realtime;
 
 namespace OrderPulse.Api.Services;
 
-public sealed class ProductService
+public sealed class ProductService : IProductService
 {
     private readonly OrderPulseDbContext _db;
     private readonly IOrderRealtimeNotifier _realtimeNotifier;
+    private readonly TimeProvider _timeProvider;
 
-    public ProductService(OrderPulseDbContext db, IOrderRealtimeNotifier realtimeNotifier)
+    public ProductService(
+        OrderPulseDbContext db,
+        IOrderRealtimeNotifier realtimeNotifier,
+        TimeProvider? timeProvider = null)
     {
         _db = db;
         _realtimeNotifier = realtimeNotifier;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public async Task<IReadOnlyList<ProductResponse>> ListProductsAsync(
@@ -76,7 +81,7 @@ public sealed class ProductService
         }
 
         var sku = request.Sku.Trim().ToUpperInvariant();
-        var now = DateTimeOffset.UtcNow;
+        var now = _timeProvider.GetUtcNow();
 
         var product = new Product
         {
@@ -136,7 +141,7 @@ public sealed class ProductService
 
         product.StockAvailable = newAvailable;
         product.StockTotal = newTotal;
-        product.UpdatedAt = DateTimeOffset.UtcNow;
+        product.UpdatedAt = _timeProvider.GetUtcNow();
 
         await _db.SaveChangesAsync(cancellationToken);
         await tx.CommitAsync(cancellationToken);

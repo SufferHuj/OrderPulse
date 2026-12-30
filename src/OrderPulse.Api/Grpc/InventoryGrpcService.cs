@@ -2,20 +2,20 @@ using System.Globalization;
 using System.Security.Claims;
 using Grpc.Core;
 using Microsoft.AspNetCore.Authorization;
-using OrderPulse.Api.Data.Entities;
 using OrderPulse.Api.Dtos;
 using OrderPulse.Api.Errors;
 using OrderPulse.Api.Services;
 using OrderPulse.Contracts.Inventory.V1;
+using OrderPulse.Fulfillment.Contracts;
 
 namespace OrderPulse.Api.Grpc;
 
 [Authorize]
 public sealed class InventoryGrpcService : InventoryService.InventoryServiceBase
 {
-    private readonly ProductService _productService;
+    private readonly IProductService _productService;
 
-    public InventoryGrpcService(ProductService productService)
+    public InventoryGrpcService(IProductService productService)
     {
         _productService = productService;
     }

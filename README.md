@@ -62,7 +62,7 @@ flowchart LR
    - Canonical ascending UUID lock acquisition (`SELECT ... FROM products WHERE id = ANY(@ids) ORDER BY id ASC FOR UPDATE`) preventing multi-SKU deadlocks.
    - Transactional idempotency via `pg_advisory_xact_lock(hashtextextended(...))` + SHA-256 canonical `request_hash`.
    - Refresh token rotation with **token-family reuse detection** (`REFRESH_TOKEN_REUSED`).
-4. **Zero Blind `Task.Delay` Waits**: Deterministic `Channel<T>` streaming (`OrderSignalRClient`), Playwright auto-waiting locators (`GetByTestId`), and bounded DB/DLQ/Webhook polling (`BoundedPoller`) with rich diagnostic dumps.
+4. **Zero Blind `Task.Delay` Waits**: Deterministic broadcast event streaming (`OrderSignalRClient`), Playwright auto-waiting locators (`GetByTestId`), and bounded DB/DLQ/Webhook polling (`BoundedPoller`) with rich diagnostic dumps.
 5. **Zero Secret Leaks**: Recursive JSON/Regex/cURL redaction (`SecretMasker`) + automated `OrderPulse.CiTools audit-allure` scanning every file and `.zip` entry before artifact upload and GitHub Pages deployment.
 
 ---

@@ -192,6 +192,7 @@ async function logout() {
   els.adminPanel.hidden = true;
   els.createProductForm.hidden = true;
   els.authSection.hidden = false;
+  setRealtimeBadge(false);
   updateCartUi();
 }
 
@@ -240,12 +241,20 @@ async function connectSignalR() {
     }
   });
 
-  connection.onreconnected(() => setRealtimeBadge(true));
+  connection.onreconnected(() => {
+    setRealtimeBadge(true);
+    Promise.all([loadProducts(), loadOrders()]).catch(() => {});
+  });
   connection.onclose(() => setRealtimeBadge(false));
 
-  await connection.start();
-  state.hubConnection = connection;
-  setRealtimeBadge(true);
+  try {
+    await connection.start();
+    state.hubConnection = connection;
+    setRealtimeBadge(true);
+  } catch {
+    state.hubConnection = null;
+    setRealtimeBadge(false);
+  }
 }
 
 function setRealtimeBadge(connected) {
@@ -322,8 +331,8 @@ function renderCatalog() {
     addBtn.type = "button";
     addBtn.className = "btn btn-secondary";
     addBtn.dataset.testid = `add-to-cart-${product.sku}`;
-    addBtn.disabled = product.stock_available <= 0;
     const inCart = state.cart.get(product.id) || 0;
+    addBtn.disabled = product.stock_available <= 0 || inCart >= product.stock_available;
     addBtn.textContent = inCart > 0 ? `Add (+1, in cart: ${inCart})` : "Add to Cart";
     addBtn.addEventListener("click", () => {
       const current = state.cart.get(product.id) || 0;
@@ -498,7 +507,6 @@ function renderAdminStockList() {
     row.className = "admin-stock-row";
 
     const label = document.createElement("div");
-    label.innerHTML = "";
     const strong = document.createElement("strong");
     strong.textContent = `${product.sku} — ${product.name}`;
     const details = document.createElement("div");
@@ -553,6 +561,16 @@ async function handleCreateProduct(event) {
   const currency = document.getElementById("create-currency").value;
   const initial_stock = Number.parseInt(document.getElementById("create-stock").value, 10);
 
+  if (!sku || !name || !Number.isFinite(price) || price <= 0 || !Number.isInteger(initial_stock) || initial_stock < 0) {
+    showFeedback("Please provide valid SKU, name, positive price, and non-negative initial stock.", true);
+    return;
+  }
+
+  const submitBtn = event.target.querySelector('button[type="submit"]');
+  if (submitBtn) {
+    submitBtn.disabled = true;
+  }
+
   try {
     await apiRequest("/api/v1/admin/products", {
       method: "POST",
@@ -563,6 +581,10 @@ async function handleCreateProduct(event) {
     await loadProducts();
   } catch (err) {
     showFeedback(err.message || "Failed to create product.", true);
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+    }
   }
 }
 

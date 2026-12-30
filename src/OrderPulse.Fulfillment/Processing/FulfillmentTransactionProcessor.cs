@@ -12,11 +12,13 @@ public sealed record FulfillmentProcessOutcome(
 
 public sealed class FulfillmentTransactionProcessor
 {
-    private readonly FulfillmentDataSource _dataSource;
+    private readonly NpgsqlDataSource _dataSource;
+    private readonly TimeProvider _timeProvider;
 
-    public FulfillmentTransactionProcessor(FulfillmentDataSource dataSource)
+    public FulfillmentTransactionProcessor(NpgsqlDataSource dataSource, TimeProvider? timeProvider = null)
     {
-        _dataSource = dataSource;
+        _dataSource = dataSource ?? throw new ArgumentNullException(nameof(dataSource));
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public async Task<FulfillmentProcessOutcome> ProcessAsync(
@@ -25,11 +27,10 @@ public sealed class FulfillmentTransactionProcessor
         OrderStatusChangedIntegrationEvent? statusEvt,
         CancellationToken cancellationToken)
     {
-        await using var conn = new NpgsqlConnection(_dataSource.ConnectionString);
-        await conn.OpenAsync(cancellationToken);
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken);
         await using var tx = await conn.BeginTransactionAsync(cancellationToken);
 
-        var now = DateTimeOffset.UtcNow;
+        var now = _timeProvider.GetUtcNow();
 
         if (!await TryMarkMessageProcessedAsync(conn, tx, messageId, now, cancellationToken))
         {
@@ -51,7 +52,7 @@ public sealed class FulfillmentTransactionProcessor
                 cancellationToken);
         }
         else if (statusEvt is { AutoFulfill: true } &&
-                 string.Equals(statusEvt.NewStatus, "Packed", StringComparison.Ordinal))
+                 string.Equals(statusEvt.NewStatus, OrderStatuses.Packed, StringComparison.Ordinal))
         {
             (statusNotification, stockNotifications) = await TryAdvancePackedToShippedAsync(
                 conn,
@@ -118,15 +119,25 @@ public sealed class FulfillmentTransactionProcessor
         CancellationToken cancellationToken)
     {
         var order = await LockOrderForUpdateAsync(conn, tx, orderId, cancellationToken);
-        if (order is null || !order.AutoFulfill || !string.Equals(order.Status, "Reserved", StringComparison.Ordinal))
+        if (order is null || !order.AutoFulfill || !string.Equals(order.Status, OrderStatuses.Reserved, StringComparison.Ordinal))
         {
             return null;
         }
 
-        await UpdateOrderStatusAsync(conn, tx, orderId, "Packed", now, cancellationToken);
-        await InsertStatusChangedOutboxAsync(conn, tx, orderId, order.UserId, "Reserved", "Packed", true, correlationId, now, cancellationToken);
+        await UpdateOrderStatusAsync(conn, tx, orderId, OrderStatuses.Packed, now, cancellationToken);
+        await InsertStatusChangedOutboxAsync(
+            conn,
+            tx,
+            orderId,
+            order.UserId,
+            OrderStatuses.Reserved,
+            OrderStatuses.Packed,
+            true,
+            correlationId,
+            now,
+            cancellationToken);
 
-        return new OrderStatusChangedEventDto(orderId, order.UserId, "Reserved", "Packed", now);
+        return new OrderStatusChangedEventDto(orderId, order.UserId, OrderStatuses.Reserved, OrderStatuses.Packed, now);
     }
 
     private static async Task<(OrderStatusChangedEventDto? StatusEvt, List<StockUpdatedEventDto> StockEvts)> TryAdvancePackedToShippedAsync(
@@ -139,7 +150,7 @@ public sealed class FulfillmentTransactionProcessor
     {
         var stockUpdates = new List<StockUpdatedEventDto>();
         var order = await LockOrderForUpdateAsync(conn, tx, orderId, cancellationToken);
-        if (order is null || !order.AutoFulfill || !string.Equals(order.Status, "Packed", StringComparison.Ordinal))
+        if (order is null || !order.AutoFulfill || !string.Equals(order.Status, OrderStatuses.Packed, StringComparison.Ordinal))
         {
             return (null, stockUpdates);
         }
@@ -173,19 +184,30 @@ public sealed class FulfillmentTransactionProcessor
         }
 
         await using (var commitResCmd = new NpgsqlCommand(
-            "UPDATE inventory_reservations SET status = 'Committed', updated_at = @now WHERE order_id = @oid;",
+            "UPDATE inventory_reservations SET status = @status, updated_at = @now WHERE order_id = @oid;",
             conn,
             tx))
         {
+            commitResCmd.Parameters.AddWithValue("status", ReservationStatuses.Committed);
             commitResCmd.Parameters.AddWithValue("now", now);
             commitResCmd.Parameters.AddWithValue("oid", orderId);
             await commitResCmd.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        await UpdateOrderStatusAsync(conn, tx, orderId, "Shipped", now, cancellationToken);
-        await InsertStatusChangedOutboxAsync(conn, tx, orderId, order.UserId, "Packed", "Shipped", true, correlationId, now, cancellationToken);
+        await UpdateOrderStatusAsync(conn, tx, orderId, OrderStatuses.Shipped, now, cancellationToken);
+        await InsertStatusChangedOutboxAsync(
+            conn,
+            tx,
+            orderId,
+            order.UserId,
+            OrderStatuses.Packed,
+            OrderStatuses.Shipped,
+            true,
+            correlationId,
+            now,
+            cancellationToken);
 
-        return (new OrderStatusChangedEventDto(orderId, order.UserId, "Packed", "Shipped", now), stockUpdates);
+        return (new OrderStatusChangedEventDto(orderId, order.UserId, OrderStatuses.Packed, OrderStatuses.Shipped, now), stockUpdates);
     }
 
     private static async Task<Dictionary<Guid, int>> LoadOrderItemQuantitiesAsync(
@@ -294,7 +316,7 @@ public sealed class FulfillmentTransactionProcessor
             conn,
             tx);
         cmd.Parameters.AddWithValue("id", outboxId);
-        cmd.Parameters.AddWithValue("etype", "OrderStatusChanged");
+        cmd.Parameters.AddWithValue("etype", OutboxEventTypes.OrderStatusChanged);
         cmd.Parameters.AddWithValue("rkey", MessagingTopology.OrderStatusChangedRoutingKey);
         cmd.Parameters.AddWithValue("agg", orderId);
         cmd.Parameters.AddWithValue("payload", payloadJson);

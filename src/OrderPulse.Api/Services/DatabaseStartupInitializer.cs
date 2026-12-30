@@ -1,10 +1,11 @@
+using System.Data;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using OrderPulse.Api.Configuration;
 using OrderPulse.Api.Data;
-using OrderPulse.Api.Data.Entities;
 using OrderPulse.Api.Security;
+using OrderPulse.Fulfillment.Contracts;
 
 namespace OrderPulse.Api.Services;
 
@@ -13,20 +14,26 @@ public sealed class DatabaseStartupInitializer
     private const long StartupMigrationAdvisoryLockKey = 88442211L;
 
     private readonly IServiceProvider _services;
+    private readonly NpgsqlDataSource _dataSource;
     private readonly IConfiguration _configuration;
     private readonly IOptions<DatabaseOptions> _databaseOptions;
+    private readonly TimeProvider _timeProvider;
     private readonly ILogger<DatabaseStartupInitializer> _logger;
 
     public DatabaseStartupInitializer(
         IServiceProvider services,
+        NpgsqlDataSource dataSource,
         IConfiguration configuration,
         IOptions<DatabaseOptions> databaseOptions,
-        ILogger<DatabaseStartupInitializer> logger)
+        ILogger<DatabaseStartupInitializer> logger,
+        TimeProvider? timeProvider = null)
     {
         _services = services;
+        _dataSource = dataSource;
         _configuration = configuration;
         _databaseOptions = databaseOptions;
         _logger = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
@@ -40,11 +47,7 @@ public sealed class DatabaseStartupInitializer
         var db = scope.ServiceProvider.GetRequiredService<OrderPulseDbContext>();
         var passwordHasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher>();
 
-        var connectionString = db.Database.GetConnectionString()
-            ?? throw new InvalidOperationException("Database connection string is not configured.");
-
-        await using var lockConn = new NpgsqlConnection(connectionString);
-        await lockConn.OpenAsync(cancellationToken);
+        await using var lockConn = await _dataSource.OpenConnectionAsync(cancellationToken);
 
         await using (var lockCmd = new NpgsqlCommand($"SELECT pg_advisory_lock({StartupMigrationAdvisoryLockKey});", lockConn))
         {
@@ -79,8 +82,18 @@ public sealed class DatabaseStartupInitializer
         }
         finally
         {
-            await using var unlockCmd = new NpgsqlCommand($"SELECT pg_advisory_unlock({StartupMigrationAdvisoryLockKey});", lockConn);
-            await unlockCmd.ExecuteNonQueryAsync(CancellationToken.None);
+            if (lockConn.State == ConnectionState.Open)
+            {
+                try
+                {
+                    await using var unlockCmd = new NpgsqlCommand($"SELECT pg_advisory_unlock({StartupMigrationAdvisoryLockKey});", lockConn);
+                    await unlockCmd.ExecuteNonQueryAsync(CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to release startup migration advisory lock; session close will release it.");
+                }
+            }
         }
     }
 
@@ -98,6 +111,17 @@ public sealed class DatabaseStartupInitializer
         }
 
         var email = rawEmail.Trim().ToLowerInvariant();
+
+        await using (var existsCmd = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM users WHERE email = @email);", conn))
+        {
+            existsCmd.Parameters.AddWithValue("email", email);
+            var alreadyExists = await existsCmd.ExecuteScalarAsync(cancellationToken) is true;
+            if (alreadyExists)
+            {
+                return;
+            }
+        }
+
         var passwordHash = await passwordHasher.HashPasswordAsync(rawPassword);
 
         await using var cmd = new NpgsqlCommand(
@@ -112,7 +136,7 @@ public sealed class DatabaseStartupInitializer
         cmd.Parameters.AddWithValue("email", email);
         cmd.Parameters.AddWithValue("hash", passwordHash);
         cmd.Parameters.AddWithValue("role", role);
-        cmd.Parameters.AddWithValue("now", DateTimeOffset.UtcNow);
+        cmd.Parameters.AddWithValue("now", _timeProvider.GetUtcNow());
 
         var inserted = await cmd.ExecuteNonQueryAsync(cancellationToken);
         if (inserted > 0)
@@ -121,7 +145,7 @@ public sealed class DatabaseStartupInitializer
         }
     }
 
-    private static async Task SeedDemoCatalogAsync(NpgsqlConnection conn, CancellationToken cancellationToken)
+    private async Task SeedDemoCatalogAsync(NpgsqlConnection conn, CancellationToken cancellationToken)
     {
         var demoItems = new (string Sku, string Name, decimal Price, string Currency, int Stock)[]
         {
@@ -130,7 +154,7 @@ public sealed class DatabaseStartupInitializer
             ("OP-MON-27Q", "OrderPulse 27\" QHD IPS Monitor", 34990.00m, "RUB", 12)
         };
 
-        var now = DateTimeOffset.UtcNow;
+        var now = _timeProvider.GetUtcNow();
         foreach (var item in demoItems)
         {
             await using var cmd = new NpgsqlCommand(

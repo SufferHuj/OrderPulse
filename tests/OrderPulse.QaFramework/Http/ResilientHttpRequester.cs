@@ -126,7 +126,7 @@ public sealed class ResilientHttpRequester
 
                     return new QaHttpResponse(response.StatusCode, responseBody, headers, sw.ElapsedMilliseconds);
                 }
-                catch (HttpRequestException ex)
+                catch (Exception ex) when (ex is HttpRequestException || (ex is TaskCanceledException && !cancellationToken.IsCancellationRequested))
                 {
                     sw.Stop();
                     lastNetworkError = ex;
@@ -136,7 +136,7 @@ public sealed class ResilientHttpRequester
                         continue;
                     }
 
-                    throw new HttpRequestException(_masker.MaskException(ex), ex);
+                    throw new HttpRequestException(_masker.MaskException(ex));
                 }
             }
 

@@ -42,7 +42,12 @@ public sealed record GeneratedTokens(
     int ExpiresInSeconds,
     DateTimeOffset RefreshExpiresAt);
 
-public sealed class JwtTokenService
+public interface IJwtTokenService
+{
+    GeneratedTokens IssueTokenPair(Guid userId, string email, string role, DateTimeOffset nowUtc);
+}
+
+public sealed class JwtTokenService : IJwtTokenService
 {
     private readonly IOptions<JwtOptions> _options;
 

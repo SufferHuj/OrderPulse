@@ -269,9 +269,69 @@ public sealed class ResilientHttpRequesterAndClientTests : IDisposable
         await act.Should().ThrowAsync<ContractValidationException>();
     }
 
+    [Fact]
+    public async Task GetRequest_RetriesOnHttpClientTimeout_AndSucceeds()
+    {
+        var attempts = 0;
+        using var handler = new DelegateHttpMessageHandler((_, _) =>
+        {
+            attempts++;
+            if (attempts == 1)
+            {
+                throw new TaskCanceledException("Simulated timeout on first GET attempt.");
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"status\":\"ok\"}", Encoding.UTF8, "application/json")
+            });
+        });
+
+        using var httpClient = new HttpClient(handler) { BaseAddress = new Uri("http://stub.local") };
+        var requester = new ResilientHttpRequester(httpClient, _masker, maxRetries: 2, initialBackoffMs: 10);
+
+        var resp = await requester.SendAsync(
+            () => new HttpRequestMessage(HttpMethod.Get, "/api/v1/timeout-retry"),
+            new[] { HttpStatusCode.OK });
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        attempts.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task ExhaustedNetworkRetries_MasksMessage_AndOmitsRawInnerException()
+    {
+        using var handler = new DelegateHttpMessageHandler((_, _) =>
+            throw new HttpRequestException("Upstream socket error with TopSecretLeakValue!77"));
+
+        using var httpClient = new HttpClient(handler) { BaseAddress = new Uri("http://stub.local") };
+        var requester = new ResilientHttpRequester(httpClient, _masker, maxRetries: 1, initialBackoffMs: 10);
+
+        var act = async () => await requester.SendAsync(
+            () => new HttpRequestMessage(HttpMethod.Get, "/api/v1/broken"));
+
+        var ex = await act.Should().ThrowAsync<HttpRequestException>();
+        ex.Which.Message.Should().NotContain("TopSecretLeakValue!77");
+        ex.Which.Message.Should().Contain(SecretMasker.MaskPlaceholder);
+        ex.Which.InnerException.Should().BeNull("raw unmasked inner exceptions must not leak into xUnit/Allure traces");
+    }
+
     public void Dispose()
     {
         _server.Stop();
         _server.Dispose();
+    }
+
+    private sealed class DelegateHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _handler;
+
+        public DelegateHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
+        {
+            _handler = handler;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            _handler(request, cancellationToken);
     }
 }

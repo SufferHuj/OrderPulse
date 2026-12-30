@@ -11,7 +11,7 @@ internal static class ProductEndpoints
         var products = v1.MapGroup("/products").WithTags("Products");
 
         products.MapGet("/", async (
-                ProductService productService,
+                IProductService productService,
                 [FromQuery] int? limit,
                 [FromQuery] int? offset,
                 CancellationToken ct) => Results.Ok(await productService.ListProductsAsync(limit ?? 50, offset ?? 0, ct)))
@@ -20,7 +20,7 @@ internal static class ProductEndpoints
 
         products.MapGet("/{id:guid}", async (
                 Guid id,
-                ProductService productService,
+                IProductService productService,
                 CancellationToken ct) => Results.Ok(await productService.GetProductAsync(id, ct)))
             .Produces<ProductResponse>(StatusCodes.Status200OK)
             .Produces<ProblemDetails>(StatusCodes.Status404NotFound)
@@ -30,7 +30,7 @@ internal static class ProductEndpoints
 
         admin.MapPost("/products", async (
                 [FromBody] CreateProductRequest request,
-                ProductService productService,
+                IProductService productService,
                 CancellationToken ct) =>
             {
                 var created = await productService.CreateProductAsync(request, ct);
@@ -46,7 +46,7 @@ internal static class ProductEndpoints
         admin.MapPatch("/products/{id:guid}/stock", async (
                 Guid id,
                 [FromBody] AdjustStockRestRequest request,
-                ProductService productService,
+                IProductService productService,
                 CancellationToken ct) => Results.Ok(await productService.AdjustStockAsync(id, request.Delta, ct)))
             .Produces<ProductResponse>(StatusCodes.Status200OK)
             .Produces<ProblemDetails>(StatusCodes.Status401Unauthorized)

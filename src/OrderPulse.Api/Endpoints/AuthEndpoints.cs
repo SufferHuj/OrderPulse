@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using OrderPulse.Api.Dtos;
 using OrderPulse.Api.Services;
@@ -14,7 +15,7 @@ internal static class AuthEndpoints
 
         auth.MapPost("/register", async (
                 [FromBody] RegisterRequest request,
-                AuthService authService,
+                IAuthService authService,
                 CancellationToken ct) =>
             {
                 var created = await authService.RegisterAsync(request, ct);
@@ -27,7 +28,7 @@ internal static class AuthEndpoints
 
         auth.MapPost("/login", async (
                 [FromBody] LoginRequest request,
-                AuthService authService,
+                IAuthService authService,
                 CancellationToken ct) => Results.Ok(await authService.LoginAsync(request, ct)))
             .Produces<AuthTokensResponse>(StatusCodes.Status200OK)
             .Produces<ProblemDetails>(StatusCodes.Status401Unauthorized)
@@ -35,7 +36,7 @@ internal static class AuthEndpoints
 
         auth.MapPost("/refresh", async (
                 [FromBody] RefreshTokenRequest request,
-                AuthService authService,
+                IAuthService authService,
                 CancellationToken ct) => Results.Ok(await authService.RefreshAsync(request, ct)))
             .Produces<AuthTokensResponse>(StatusCodes.Status200OK)
             .Produces<ProblemDetails>(StatusCodes.Status401Unauthorized)
@@ -43,15 +44,11 @@ internal static class AuthEndpoints
 
         auth.MapPost("/logout", async (
                 HttpContext httpContext,
-                AuthService authService,
+                IAuthService authService,
                 CancellationToken ct) =>
             {
                 var userId = EndpointSecurityHelpers.GetRequiredUserId(httpContext.User);
-                LogoutRequest? body = null;
-                if (httpContext.Request.ContentLength is > 0)
-                {
-                    body = await httpContext.Request.ReadFromJsonAsync<LogoutRequest>(OrderPulseJson.SerializerOptions, ct);
-                }
+                var body = await TryReadOptionalLogoutBodyAsync(httpContext.Request, ct);
 
                 await authService.LogoutAsync(userId, body?.RefreshToken, ct);
                 return Results.NoContent();
@@ -62,7 +59,7 @@ internal static class AuthEndpoints
 
         auth.MapGet("/me", async (
                 ClaimsPrincipal principal,
-                AuthService authService,
+                IAuthService authService,
                 CancellationToken ct) =>
             {
                 var userId = EndpointSecurityHelpers.GetRequiredUserId(principal);
@@ -71,5 +68,24 @@ internal static class AuthEndpoints
             .Produces<UserProfileResponse>(StatusCodes.Status200OK)
             .Produces<ProblemDetails>(StatusCodes.Status401Unauthorized)
             .RequireAuthorization();
+    }
+
+    private static async Task<LogoutRequest?> TryReadOptionalLogoutBodyAsync(HttpRequest request, CancellationToken ct)
+    {
+        var hasExplicitBody = request.ContentLength is > 0;
+        var hasChunkedJsonBody = request.ContentLength is null && request.HasJsonContentType();
+        if (!hasExplicitBody && !hasChunkedJsonBody)
+        {
+            return null;
+        }
+
+        try
+        {
+            return await request.ReadFromJsonAsync<LogoutRequest>(OrderPulseJson.SerializerOptions, ct);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 }

@@ -4,6 +4,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Npgsql;
+using NpgsqlTypes;
 using OrderPulse.Fulfillment.Contracts;
 using OrderPulse.Fulfillment.Messaging;
 using OrderPulse.Fulfillment.Options;
@@ -45,21 +46,24 @@ public sealed class OutboxWakeupSignal : IOutboxWakeupSignal
 
 public sealed class OutboxPublisherHostedService : BackgroundService
 {
-    private readonly FulfillmentDataSource _dataSource;
+    private readonly NpgsqlDataSource _dataSource;
     private readonly IOptions<RabbitMqOptions> _rabbitOptions;
     private readonly IOutboxWakeupSignal _wakeupSignal;
+    private readonly TimeProvider _timeProvider;
     private readonly ILogger<OutboxPublisherHostedService> _logger;
 
     public OutboxPublisherHostedService(
-        FulfillmentDataSource dataSource,
+        NpgsqlDataSource dataSource,
         IOptions<RabbitMqOptions> rabbitOptions,
         IOutboxWakeupSignal wakeupSignal,
-        ILogger<OutboxPublisherHostedService> logger)
+        ILogger<OutboxPublisherHostedService> logger,
+        TimeProvider? timeProvider = null)
     {
         _dataSource = dataSource;
         _rabbitOptions = rabbitOptions;
         _wakeupSignal = wakeupSignal;
         _logger = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -110,8 +114,7 @@ public sealed class OutboxPublisherHostedService : BackgroundService
 
     private async Task<int> PublishBatchAsync(IChannel channel, CancellationToken cancellationToken)
     {
-        await using var conn = new NpgsqlConnection(_dataSource.ConnectionString);
-        await conn.OpenAsync(cancellationToken);
+        await using var conn = await _dataSource.OpenConnectionAsync(cancellationToken);
         await using var tx = await conn.BeginTransactionAsync(cancellationToken);
 
         var rows = new List<OutboxRow>();
@@ -145,7 +148,9 @@ public sealed class OutboxPublisherHostedService : BackgroundService
             return 0;
         }
 
-        var now = DateTimeOffset.UtcNow;
+        var now = _timeProvider.GetUtcNow();
+        var publishedIds = new List<Guid>(rows.Count);
+
         foreach (var row in rows)
         {
             try
@@ -168,15 +173,9 @@ public sealed class OutboxPublisherHostedService : BackgroundService
                     body: body,
                     cancellationToken: cancellationToken);
 
-                await using var markCmd = new NpgsqlCommand(
-                    "UPDATE outbox_messages SET published_at = @now, last_error = NULL WHERE id = @id;",
-                    conn,
-                    tx);
-                markCmd.Parameters.AddWithValue("now", now);
-                markCmd.Parameters.AddWithValue("id", row.Id);
-                await markCmd.ExecuteNonQueryAsync(cancellationToken);
+                publishedIds.Add(row.Id);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 _logger.LogWarning(ex, "Failed to publish outbox message {OutboxId}.", row.Id);
                 await using var failCmd = new NpgsqlCommand(
@@ -192,6 +191,20 @@ public sealed class OutboxPublisherHostedService : BackgroundService
                 failCmd.Parameters.AddWithValue("id", row.Id);
                 await failCmd.ExecuteNonQueryAsync(cancellationToken);
             }
+        }
+
+        if (publishedIds.Count > 0)
+        {
+            await using var batchMarkCmd = new NpgsqlCommand(
+                "UPDATE outbox_messages SET published_at = @now, last_error = NULL WHERE id = ANY(@ids);",
+                conn,
+                tx);
+            batchMarkCmd.Parameters.AddWithValue("now", now);
+            batchMarkCmd.Parameters.Add(new NpgsqlParameter("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid)
+            {
+                Value = publishedIds.ToArray()
+            });
+            await batchMarkCmd.ExecuteNonQueryAsync(cancellationToken);
         }
 
         await tx.CommitAsync(cancellationToken);

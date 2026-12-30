@@ -70,7 +70,7 @@ public sealed class HttpInternalOrderRealtimeNotifier : IOrderRealtimeNotifier
                     (int)response.StatusCode);
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning(ex, "Failed to deliver internal realtime notification {NotificationType}.", request.NotificationType);
         }

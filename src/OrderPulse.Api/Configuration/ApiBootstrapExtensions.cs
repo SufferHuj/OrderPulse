@@ -5,7 +5,6 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
-using OrderPulse.Api.Data.Entities;
 using OrderPulse.Api.Endpoints;
 using OrderPulse.Api.Errors;
 using OrderPulse.Fulfillment.Contracts;

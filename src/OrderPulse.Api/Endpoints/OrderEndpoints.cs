@@ -14,7 +14,7 @@ internal static class OrderEndpoints
         orders.MapPost("/", async (
                 HttpContext httpContext,
                 [FromBody] CreateOrderRequest request,
-                OrderService orderService,
+                IOrderService orderService,
                 CancellationToken ct) =>
             {
                 var userId = EndpointSecurityHelpers.GetRequiredUserId(httpContext.User);
@@ -39,7 +39,7 @@ internal static class OrderEndpoints
 
         orders.MapGet("/", async (
                 ClaimsPrincipal principal,
-                OrderService orderService,
+                IOrderService orderService,
                 [FromQuery] int? limit,
                 [FromQuery] int? offset,
                 CancellationToken ct) =>
@@ -53,7 +53,7 @@ internal static class OrderEndpoints
         orders.MapGet("/{id:guid}", async (
                 Guid id,
                 ClaimsPrincipal principal,
-                OrderService orderService,
+                IOrderService orderService,
                 CancellationToken ct) =>
             {
                 var (userId, role) = EndpointSecurityHelpers.GetRequiredUserAndRole(principal);
@@ -67,7 +67,7 @@ internal static class OrderEndpoints
         orders.MapPost("/{id:guid}/cancel", async (
                 Guid id,
                 HttpContext httpContext,
-                OrderService orderService,
+                IOrderService orderService,
                 CancellationToken ct) =>
             {
                 var (userId, role) = EndpointSecurityHelpers.GetRequiredUserAndRole(httpContext.User);
@@ -83,7 +83,7 @@ internal static class OrderEndpoints
         orders.MapPost("/{id:guid}/advance", async (
                 Guid id,
                 HttpContext httpContext,
-                OrderService orderService,
+                IOrderService orderService,
                 CancellationToken ct) =>
             {
                 var correlationId = httpContext.Request.Headers["X-Correlation-Id"].FirstOrDefault() ?? httpContext.TraceIdentifier;

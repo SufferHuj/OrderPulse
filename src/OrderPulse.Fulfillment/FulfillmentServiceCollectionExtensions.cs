@@ -1,4 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Npgsql;
 using OrderPulse.Fulfillment.Processing;
 using OrderPulse.Fulfillment.Realtime;
 using OrderPulse.Fulfillment.Webhooks;
@@ -9,7 +11,10 @@ public static class FulfillmentServiceCollectionExtensions
 {
     public static IServiceCollection AddFulfillmentCore(this IServiceCollection services, string connectionString)
     {
-        services.AddSingleton(new FulfillmentDataSource(connectionString));
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+
+        services.TryAddSingleton(TimeProvider.System);
+        services.TryAddSingleton(_ => NpgsqlDataSource.Create(connectionString));
         services.AddSingleton<FulfillmentTransactionProcessor>();
         services.AddSingleton<IOutboxWakeupSignal, OutboxWakeupSignal>();
         services.AddHttpClient<IWebhookDispatcher, WebhookDispatcher>(client =>

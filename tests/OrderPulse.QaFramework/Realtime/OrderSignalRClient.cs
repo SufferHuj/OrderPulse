@@ -1,6 +1,4 @@
-using System.Collections.Concurrent;
 using System.Text.Json;
-using System.Threading.Channels;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.DependencyInjection;
 using OrderPulse.QaFramework.Contracts;
@@ -17,8 +15,10 @@ public sealed class OrderSignalRClient : IAsyncDisposable
 {
     private readonly HubConnection _connection;
     private readonly SecretMasker _masker;
-    private readonly Channel<QaRealtimeEnvelope> _channel = Channel.CreateUnbounded<QaRealtimeEnvelope>();
-    private readonly ConcurrentQueue<QaRealtimeEnvelope> _history = new();
+    private readonly object _sync = new();
+    private readonly List<QaRealtimeEnvelope> _history = new();
+    private TaskCompletionSource<bool> _arrivalSignal = CreateSignal();
+    private bool _disposed;
 
     public OrderSignalRClient(string baseUrl, string accessToken, SecretMasker masker)
     {
@@ -47,7 +47,16 @@ public sealed class OrderSignalRClient : IAsyncDisposable
         _connection.On<QaStockUpdatedEvent>("StockUpdated", evt => Enqueue("StockUpdated", evt));
     }
 
-    public IReadOnlyCollection<QaRealtimeEnvelope> ReceivedHistory => _history.ToArray();
+    public IReadOnlyCollection<QaRealtimeEnvelope> ReceivedHistory
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _history.ToArray();
+            }
+        }
+    }
 
     public Task StartAsync(CancellationToken ct = default) => _connection.StartAsync(ct);
 
@@ -58,29 +67,36 @@ public sealed class OrderSignalRClient : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(predicate);
 
-        // First scan already-buffered history so events that arrived before WaitForEventAsync are never missed!
-        foreach (var item in _history)
-        {
-            if (item.Payload is TEvent typedExisting && predicate(typedExisting))
-            {
-                return typedExisting;
-            }
-        }
-
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeout);
 
+        var cursor = 0;
+
         try
         {
-            while (await _channel.Reader.WaitToReadAsync(cts.Token))
+            while (true)
             {
-                while (_channel.Reader.TryRead(out var envelope))
+                Task<bool> nextSignal;
+                lock (_sync)
                 {
-                    if (envelope.Payload is TEvent typed && predicate(typed))
+                    while (cursor < _history.Count)
                     {
-                        return typed;
+                        var item = _history[cursor++];
+                        if (item.Payload is TEvent typed && predicate(typed))
+                        {
+                            return typed;
+                        }
                     }
+
+                    if (_disposed)
+                    {
+                        break;
+                    }
+
+                    nextSignal = _arrivalSignal.Task;
                 }
+
+                await nextSignal.WaitAsync(cts.Token);
             }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -88,24 +104,46 @@ public sealed class OrderSignalRClient : IAsyncDisposable
             // Fall through to diagnostic timeout message.
         }
 
+        var snapshot = ReceivedHistory;
         var dump = string.Join(
             "; ",
-            _history.Select(e => $"{e.EventName}:{_masker.MaskJsonOrText(JsonSerializer.Serialize(e.Payload))}"));
+            snapshot.Select(e => $"{e.EventName}:{_masker.MaskJsonOrText(JsonSerializer.Serialize(e.Payload))}"));
 
         throw new TimeoutException(
-            $"Timed out after {timeout.TotalSeconds:0.##}s waiting for SignalR event '{typeof(TEvent).Name}'. Buffered events ({_history.Count}): [{dump}]");
+            $"Timed out after {timeout.TotalSeconds:0.##}s waiting for SignalR event '{typeof(TEvent).Name}'. Buffered events ({snapshot.Count}): [{dump}]");
     }
 
     private void Enqueue(string eventName, object payload)
     {
-        var env = new QaRealtimeEnvelope(eventName, payload, DateTimeOffset.UtcNow);
-        _history.Enqueue(env);
-        _channel.Writer.TryWrite(env);
+        TaskCompletionSource<bool> toRelease;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _history.Add(new QaRealtimeEnvelope(eventName, payload, DateTimeOffset.UtcNow));
+            toRelease = _arrivalSignal;
+            _arrivalSignal = CreateSignal();
+        }
+
+        toRelease.TrySetResult(true);
     }
+
+    private static TaskCompletionSource<bool> CreateSignal() =>
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public async ValueTask DisposeAsync()
     {
-        _channel.Writer.TryComplete();
+        TaskCompletionSource<bool> toRelease;
+        lock (_sync)
+        {
+            _disposed = true;
+            toRelease = _arrivalSignal;
+        }
+
+        toRelease.TrySetResult(false);
         await _connection.DisposeAsync();
     }
 }

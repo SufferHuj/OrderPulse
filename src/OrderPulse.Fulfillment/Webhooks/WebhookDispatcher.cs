@@ -79,7 +79,7 @@ public sealed class WebhookDispatcher : IWebhookDispatcher
                     return;
                 }
             }
-            catch (HttpRequestException ex)
+            catch (Exception ex) when (ex is HttpRequestException || (ex is TaskCanceledException && !cancellationToken.IsCancellationRequested))
             {
                 if (attempt == maxAttempts)
                 {

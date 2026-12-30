@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using OrderPulse.Api;
 using OrderPulse.Api.Configuration;
 using OrderPulse.Api.Data;
@@ -63,15 +64,18 @@ namespace OrderPulse.Api
             var connectionString = builder.Configuration.GetConnectionString("Postgres")
                 ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
 
-            builder.Services.AddDbContext<OrderPulseDbContext>(opts => opts.UseNpgsql(connectionString));
+            builder.Services.AddSingleton(TimeProvider.System);
+            builder.Services.AddFulfillmentCore(connectionString);
+            builder.Services.AddDbContext<OrderPulseDbContext>((sp, opts) =>
+                opts.UseNpgsql(sp.GetRequiredService<NpgsqlDataSource>()));
 
             builder.Services.AddSingleton<IPasswordHasher, BcryptPasswordHasher>();
-            builder.Services.AddSingleton<JwtTokenService>();
+            builder.Services.AddSingleton<IJwtTokenService, JwtTokenService>();
             builder.Services.AddSingleton<DatabaseStartupInitializer>();
 
-            builder.Services.AddScoped<AuthService>();
-            builder.Services.AddScoped<ProductService>();
-            builder.Services.AddScoped<OrderService>();
+            builder.Services.AddScoped<IAuthService, AuthService>();
+            builder.Services.AddScoped<IProductService, ProductService>();
+            builder.Services.AddScoped<IOrderService, OrderService>();
 
             builder.Services.AddSignalR()
                 .AddJsonProtocol(opts =>
@@ -81,7 +85,6 @@ namespace OrderPulse.Api
                 });
 
             builder.Services.AddSingleton<IOrderRealtimeNotifier, InProcessOrderRealtimeNotifier>();
-            builder.Services.AddFulfillmentCore(connectionString);
             builder.Services.AddHostedService<OutboxPublisherHostedService>();
 
             if (builder.Configuration.GetValue("Fulfillment:EmbeddedConsumer", false))
