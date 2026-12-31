@@ -147,12 +147,22 @@ public sealed class ValidatorsAndDataGeneratorTests
     }
 
     [Theory]
+    [InlineData("TEST_BASE_URL")]
+    [InlineData("TEST_GRPC_URL")]
+    public void InvalidEndpointsDoNotExposeCredentials(string name)
+    {
+        // xUnit includes theory arguments in public test reports.
+        var value = name == "TEST_BASE_URL" ? "https://user:private-value@host" : "http://host?token=private-value";
+        var load = () => TestSettings.FromEnvironment(key => key == name ? value : null);
+        var error = load.Should().Throw<ArgumentException>().Which;
+        error.Message.Should().Contain(name).And.NotContain("private-value");
+    }
+
+    [Theory]
     [InlineData("POSTGRES_PORT", "-1")]
-    [InlineData("TEST_BASE_URL", "https://user:private-value@host")]
-    [InlineData("TEST_GRPC_URL", "http://host?token=private-value")]
     [InlineData("TEST_RABBITMQ_PORT", "65536")]
     [InlineData("TEST_RABBITMQ_PORT", "not-a-port")]
-    public void InvalidEndpointsFailBeforeStartingTheEnvironment(string name, string value)
+    public void InvalidPortsFailBeforeStartingTheEnvironment(string name, string value)
     {
         var load = () => TestSettings.FromEnvironment(key => key == name ? value : null);
         load.Should().Throw<ArgumentException>().Which.Message.Should().NotContain(value);
