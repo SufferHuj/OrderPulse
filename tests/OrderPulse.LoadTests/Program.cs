@@ -18,15 +18,20 @@ public static class Program
 {
     public static async Task<int> Main(string[] args)
     {
-        var settings = TestSettings.FromEnvironment();
-        var baseUrl = GetArg(args, "--base-url") ?? settings.ExternalBaseUrl ?? "http://127.0.0.1:5000";
-        var grpcUrl = GetArg(args, "--grpc-url") ?? settings.ExternalGrpcUrl ?? "http://127.0.0.1:5001";
+        var settings = TestSettings.FromEnvironment(key => key switch
+        {
+            "TEST_BASE_URL" => GetArg(args, "--base-url") ?? Environment.GetEnvironmentVariable(key),
+            "TEST_GRPC_URL" => GetArg(args, "--grpc-url") ?? Environment.GetEnvironmentVariable(key),
+            _ => Environment.GetEnvironmentVariable(key)
+        });
+        var baseUrl = settings.ExternalBaseUrl ?? "http://127.0.0.1:5000";
+        var grpcUrl = settings.ExternalGrpcUrl ?? "http://127.0.0.1:5001";
         var durationSec = int.TryParse(GetArg(args, "--duration"), out var d) ? Math.Clamp(d, 5, 300) : 15;
 
         Console.WriteLine($"[OrderPulse.LoadTests] BaseUrl={baseUrl} | GrpcUrl={grpcUrl} | Duration={durationSec}s");
 
         var masker = new SecretMasker();
-        using var setupHttp = new HttpClient
+        using var setupHttp = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         {
             BaseAddress = new Uri(baseUrl),
             Timeout = TimeSpan.FromSeconds(15)
@@ -88,6 +93,7 @@ public static class Program
 
         using var loadHttp = new HttpClient(new SocketsHttpHandler
         {
+            AllowAutoRedirect = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             MaxConnectionsPerServer = 64
         })

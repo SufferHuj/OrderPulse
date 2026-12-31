@@ -72,28 +72,35 @@ public sealed class ResilientHttpRequester
     {
         ArgumentNullException.ThrowIfNull(requestFactory);
 
-        using var previewRequest = requestFactory();
-        var method = previewRequest.Method;
-        var resolvedUri = ResolveUri(previewRequest.RequestUri);
+        using var firstRequest = requestFactory();
+        var method = firstRequest.Method;
+        var resolvedUri = ResolveUri(firstRequest.RequestUri);
+        firstRequest.RequestUri = resolvedUri;
         var maskedUrl = _masker.MaskText(resolvedUri.ToString());
-        var canRetry = IsRetrySafe(previewRequest);
+        var canRetry = IsRetrySafe(firstRequest);
 
         return await AllureSafe.StepAsync($"HTTP {method.Method} {maskedUrl}", async () =>
         {
             var maxAttempts = canRetry ? _maxRetries + 1 : 1;
-            Exception? lastNetworkError = null;
-
-            for (var attempt = 1; attempt <= maxAttempts; attempt++)
+            for (var attempt = 1; ; attempt++)
             {
-                using var request = requestFactory();
-                request.RequestUri = ResolveUri(request.RequestUri);
-
-                var requestBody = request.Content is not null
-                    ? await request.Content.ReadAsStringAsync(cancellationToken)
-                    : null;
-
-                if (attempt == 1)
+                cancellationToken.ThrowIfCancellationRequested();
+                using var retry = attempt == 1 ? null : requestFactory();
+                var request = retry ?? firstRequest;
+                if (retry is not null)
                 {
+                    retry.RequestUri = ResolveUri(retry.RequestUri);
+                    if (retry.Method != method || retry.RequestUri != resolvedUri ||
+                        !IdempotencyKeys(firstRequest).SequenceEqual(IdempotencyKeys(retry)))
+                    {
+                        throw new InvalidOperationException("A retry must preserve the HTTP method, URI and idempotency key.");
+                    }
+                }
+                else
+                {
+                    var requestBody = request.Content is not null
+                        ? await request.Content.ReadAsStringAsync(cancellationToken)
+                        : null;
                     var curl = CurlBuilder.BuildMaskedCurl(request, requestBody, _masker);
                     AllureSafe.AddTextAttachment("Request cURL", "text/plain", curl, ".sh");
                 }
@@ -119,7 +126,7 @@ public sealed class ResilientHttpRequester
                         throw new UnexpectedStatusException(
                             response.StatusCode,
                             expectedStatuses,
-                            request.RequestUri.ToString(),
+                            resolvedUri.ToString(),
                             responseBody,
                             _masker);
                     }
@@ -129,7 +136,6 @@ public sealed class ResilientHttpRequester
                 catch (Exception ex) when (ex is HttpRequestException || (ex is TaskCanceledException && !cancellationToken.IsCancellationRequested))
                 {
                     sw.Stop();
-                    lastNetworkError = ex;
                     if (attempt < maxAttempts)
                     {
                         await DelayBackoffAsync(attempt, cancellationToken);
@@ -139,8 +145,6 @@ public sealed class ResilientHttpRequester
                     throw new HttpRequestException(_masker.MaskException(ex));
                 }
             }
-
-            throw new HttpRequestException(_masker.MaskText(lastNetworkError?.Message ?? "HTTP request failed."));
         });
     }
 
@@ -190,6 +194,9 @@ public sealed class ResilientHttpRequester
         return (deserialized, raw);
     }
 
+    private static IEnumerable<string> IdempotencyKeys(HttpRequestMessage request) =>
+        request.Headers.TryGetValues("Idempotency-Key", out var values) ? values : [];
+
     public static bool IsRetrySafe(HttpRequestMessage request)
     {
         var method = request.Method;
@@ -202,14 +209,7 @@ public sealed class ResilientHttpRequester
             return true;
         }
 
-        if (method == HttpMethod.Post &&
-            request.Headers.TryGetValues("Idempotency-Key", out var values) &&
-            values.Any(v => !string.IsNullOrWhiteSpace(v)))
-        {
-            return true;
-        }
-
-        return false;
+        return method == HttpMethod.Post && IdempotencyKeys(request).Any(v => !string.IsNullOrWhiteSpace(v));
     }
 
     private Uri ResolveUri(Uri? requestUri)
@@ -242,18 +242,7 @@ public sealed class ResilientHttpRequester
             .Concat(response.Content.Headers);
 
         var maskedHeaders = _masker.MaskHeaders(allHeaders);
-        JsonNode? bodyNode = null;
-        if (!string.IsNullOrWhiteSpace(rawBody))
-        {
-            try
-            {
-                bodyNode = _masker.MaskJsonNode(JsonNode.Parse(rawBody));
-            }
-            catch (JsonException)
-            {
-                bodyNode = JsonValue.Create(_masker.MaskText(rawBody));
-            }
-        }
+        var bodyNode = string.IsNullOrWhiteSpace(rawBody) ? null : _masker.MaskBody(rawBody);
 
         var envelope = new JsonObject
         {

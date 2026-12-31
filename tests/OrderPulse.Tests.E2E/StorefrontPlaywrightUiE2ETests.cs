@@ -6,7 +6,7 @@ using Xunit;
 
 namespace OrderPulse.Tests.E2E;
 
-[Collection(OrderPulseIntegrationCollection.Name)]
+[Collection(OrderPulseEnvironmentFixture.CollectionName)]
 public sealed class StorefrontPlaywrightUiE2ETests
 {
     private readonly OrderPulseEnvironmentFixture _env;

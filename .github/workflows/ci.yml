@@ -206,7 +206,6 @@ jobs:
         env:
           TEST_BASE_URL: "http://127.0.0.1:5000"
           TEST_GRPC_URL: "http://127.0.0.1:5001"
-          TEST_DB_CONNECTION: "Host=127.0.0.1;Port=5438;Database=orderpulse;Username=orderpulse;Password=orderpulse_local_dev_pwd"
           TEST_RABBITMQ_HOST: "127.0.0.1"
           TEST_RABBITMQ_PORT: "5672"
           TEST_RABBITMQ_USER: "orderpulse"
@@ -248,12 +247,11 @@ jobs:
           dotnet run --project tools/OrderPulse.CiTools/OrderPulse.CiTools.csproj \
             --configuration Release \
             --no-build -- \
-            reconcile \
-            --connection-string "Host=127.0.0.1;Port=5438;Database=orderpulse;Username=orderpulse;Password=orderpulse_local_dev_pwd"
+            reconcile
 
       - name: Tear down Docker Compose stack
-        if: always()
-        run: docker compose down -v || true
+        if: always() && steps.compose_up.outcome != 'skipped'
+        run: docker compose down -v
 
       - name: Security Gate — Audit Allure integration results for secret leaks
         if: always() && steps.run_integration.outcome != 'skipped'

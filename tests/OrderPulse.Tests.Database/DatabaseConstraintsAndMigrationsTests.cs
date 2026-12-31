@@ -6,7 +6,7 @@ using Xunit;
 
 namespace OrderPulse.Tests.Database;
 
-[Collection(OrderPulseIntegrationCollection.Name)]
+[Collection(OrderPulseEnvironmentFixture.CollectionName)]
 public sealed class DatabaseConstraintsAndMigrationsTests
 {
     private readonly OrderPulseEnvironmentFixture _env;
@@ -19,7 +19,7 @@ public sealed class DatabaseConstraintsAndMigrationsTests
     [Fact]
     public async Task EfCoreMigrations_AreFullyReversible_UpDownUp_WithZeroPendingModelChanges()
     {
-        var report = await _env.VerifyMigrationReversibilityOnIsolatedDbAsync();
+        var report = await MigrationProbe.VerifyOnIsolatedDatabaseAsync(_env.DbConnectionString);
 
         report.HasPendingModelChanges.Should().BeFalse("EF Core model snapshot must match OrderPulseDbContext");
         report.TablesAfterInitialUp.Should().Be(8);

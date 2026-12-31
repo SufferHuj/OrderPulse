@@ -3,7 +3,7 @@ using Xunit;
 
 namespace OrderPulse.Tests.Concurrency;
 
-[CollectionDefinition(OrderPulseIntegrationCollection.Name)]
+[CollectionDefinition(OrderPulseEnvironmentFixture.CollectionName)]
 public sealed class ConcurrencyIntegrationCollection : ICollectionFixture<OrderPulseEnvironmentFixture>
 {
 }

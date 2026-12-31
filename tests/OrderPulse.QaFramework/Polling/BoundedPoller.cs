@@ -1,5 +1,3 @@
-using System.Diagnostics;
-
 namespace OrderPulse.QaFramework.Polling;
 
 public static class BoundedPoller
@@ -14,19 +12,32 @@ public static class BoundedPoller
         ArgumentNullException.ThrowIfNull(probe);
         ArgumentNullException.ThrowIfNull(timeoutMessageFactory);
 
-        var sw = Stopwatch.StartNew();
-        while (sw.Elapsed < timeout)
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(pollInterval, TimeSpan.Zero);
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(timeout);
+        var token = deadline.Token;
+        try
         {
-            var (matched, value) = await probe(ct);
-            if (matched)
+            while (true)
             {
-                return value!;
+                token.ThrowIfCancellationRequested();
+                var (matched, value) = await probe(token).WaitAsync(token);
+                token.ThrowIfCancellationRequested();
+                if (matched)
+                {
+                    return value!;
+                }
+
+                await Task.Delay(pollInterval, token);
             }
-
-            await Task.Delay(pollInterval, ct);
         }
-
-        throw new TimeoutException(timeoutMessageFactory());
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw new TimeoutException(timeoutMessageFactory());
+        }
     }
 
     public static async Task WaitUntilAsync(

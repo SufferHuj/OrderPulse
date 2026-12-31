@@ -97,4 +97,15 @@ public sealed class SecretMaskerAndCurlTests
         curl.Should().NotContain("SuperSecretPass!99");
         curl.Should().Contain(SecretMasker.MaskPlaceholder);
     }
+
+    [Fact]
+    public void IncompleteJson_DoesNotExposeUnregisteredCredentials()
+    {
+        const string truncated = """{"password":"not-registered","status":""";
+        var masker = new SecretMasker();
+
+        masker.MaskJsonOrText(truncated).Should().Be(SecretMasker.MaskPlaceholder);
+        using var request = new HttpRequestMessage(HttpMethod.Post, "http://localhost/login");
+        CurlBuilder.BuildMaskedCurl(request, truncated, masker).Should().NotContain("not-registered");
+    }
 }

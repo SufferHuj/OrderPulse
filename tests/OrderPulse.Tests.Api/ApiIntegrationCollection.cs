@@ -3,7 +3,7 @@ using Xunit;
 
 namespace OrderPulse.Tests.Api;
 
-[CollectionDefinition(OrderPulseIntegrationCollection.Name)]
+[CollectionDefinition(OrderPulseEnvironmentFixture.CollectionName)]
 public sealed class ApiIntegrationCollection : ICollectionFixture<OrderPulseEnvironmentFixture>
 {
 }

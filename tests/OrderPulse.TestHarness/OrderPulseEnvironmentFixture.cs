@@ -1,13 +1,9 @@
 using System.Net;
 using System.Net.Sockets;
 using Microsoft.AspNetCore.Builder;
-using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Infrastructure;
-using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.Configuration;
 using Npgsql;
 using OrderPulse.Api;
-using OrderPulse.Api.Data;
 using OrderPulse.QaFramework.Api;
 using OrderPulse.QaFramework.Config;
 using OrderPulse.QaFramework.Contracts;
@@ -25,25 +21,16 @@ using Xunit;
 
 namespace OrderPulse.TestHarness;
 
-[CollectionDefinition(Name)]
-public sealed class OrderPulseIntegrationCollection : ICollectionFixture<OrderPulseEnvironmentFixture>
-{
-    public const string Name = "OrderPulseIntegration";
-}
-
-public sealed record MigrationReversibilityReport(
-    int TablesAfterInitialUp,
-    int TablesAfterDownToZero,
-    int TablesAfterSecondUp,
-    bool HasPendingModelChanges);
-
 public sealed class OrderPulseEnvironmentFixture : IAsyncLifetime
 {
-    public const string TestInternalSecret = "test-harness-internal-realtime-secret-2026!";
+    public const string CollectionName = "OrderPulseIntegration";
+
+    private const string TestInternalSecret = "test-harness-internal-realtime-secret-2026!";
 
     private PostgreSqlContainer? _postgresContainer;
     private RabbitMqContainer? _rabbitContainer;
     private WebApplication? _app;
+    private bool _disposed;
     private HttpClient? _sharedHttpClient;
     private QaAuthTokens? _cachedAdminTokens;
     private QaAuthTokens? _cachedOperatorTokens;
@@ -55,10 +42,10 @@ public sealed class OrderPulseEnvironmentFixture : IAsyncLifetime
     public string BaseUrl { get; private set; } = string.Empty;
     public string GrpcUrl { get; private set; } = string.Empty;
     public string DbConnectionString { get; private set; } = string.Empty;
-    public string RabbitHost { get; private set; } = "127.0.0.1";
-    public int RabbitPort { get; private set; } = 5672;
-    public string RabbitUser { get; private set; } = "orderpulse";
-    public string RabbitPassword { get; private set; } = "orderpulse_local_rmq_pwd";
+    private string RabbitHost { get; set; } = string.Empty;
+    private int RabbitPort { get; set; }
+    private string RabbitUser { get; set; } = string.Empty;
+    private string RabbitPassword { get; set; } = string.Empty;
 
     public OrderDbVerifier DbVerifier { get; private set; } = null!;
 
@@ -69,117 +56,134 @@ public sealed class OrderPulseEnvironmentFixture : IAsyncLifetime
         Masker.RegisterSecret(Settings.WebhookSigningSecret);
         Masker.RegisterSecret(TestInternalSecret);
 
-        if (Settings.IsExternalSutMode)
+        try
         {
-            BaseUrl = Settings.ExternalBaseUrl!.TrimEnd('/');
-            GrpcUrl = (Settings.ExternalGrpcUrl ?? "http://127.0.0.1:5001").TrimEnd('/');
-            DbConnectionString = Settings.DatabaseConnectionString
-                ?? "Host=127.0.0.1;Port=5432;Database=orderpulse;Username=orderpulse;Password=orderpulse_local_dev_pwd";
-            RabbitHost = Settings.RabbitMqHost;
-            RabbitPort = Settings.RabbitMqPort;
-            RabbitUser = Settings.RabbitMqUser;
-            RabbitPassword = Settings.RabbitMqPassword;
-        }
-        else
-        {
-            var dockerEndpoint = ResolveDockerEndpoint();
-            var pgBuilder = new PostgreSqlBuilder("postgres:16-alpine")
-                .WithDatabase("orderpulse")
-                .WithUsername("orderpulse")
-                .WithPassword("orderpulse_tc_pwd");
-
-            var rmqBuilder = new RabbitMqBuilder("rabbitmq:3.13-management-alpine")
-                .WithUsername("orderpulse")
-                .WithPassword("orderpulse_tc_rmq_pwd");
-
-            if (!string.IsNullOrWhiteSpace(dockerEndpoint))
+            if (Settings.IsExternalSutMode)
             {
-                pgBuilder = pgBuilder.WithDockerEndpoint(dockerEndpoint);
-                rmqBuilder = rmqBuilder.WithDockerEndpoint(dockerEndpoint);
+                ConfigureExternalEnvironment();
+            }
+            else
+            {
+                await StartEmbeddedEnvironmentAsync();
             }
 
-            _postgresContainer = pgBuilder.Build();
-            _rabbitContainer = rmqBuilder.Build();
-
-            await Task.WhenAll(_postgresContainer.StartAsync(), _rabbitContainer.StartAsync());
-
-            WebhookMock = new WebhookMockServer(Masker);
-
-            var http1Port = ReserveFreeLoopbackPort();
-            var http2Port = ReserveFreeLoopbackPort();
-
-            DbConnectionString = _postgresContainer.GetConnectionString();
-            RabbitHost = _rabbitContainer.Hostname;
-            RabbitPort = _rabbitContainer.GetMappedPublicPort(5672);
-            RabbitUser = "orderpulse";
-            RabbitPassword = "orderpulse_tc_rmq_pwd";
-
-            BaseUrl = $"http://127.0.0.1:{http1Port}";
-            GrpcUrl = $"http://127.0.0.1:{http2Port}";
-
-            var overrides = new Dictionary<string, string?>
-            {
-                ["OrderPulsePorts:BindAnyIp"] = "false",
-                ["OrderPulsePorts:Http1"] = http1Port.ToString(),
-                ["OrderPulsePorts:Http2"] = http2Port.ToString(),
-                ["ConnectionStrings:Postgres"] = DbConnectionString,
-                ["RabbitMq:Host"] = RabbitHost,
-                ["RabbitMq:Port"] = RabbitPort.ToString(),
-                ["RabbitMq:UserName"] = RabbitUser,
-                ["RabbitMq:Password"] = RabbitPassword,
-                ["RabbitMq:VirtualHost"] = "/",
-                ["Jwt:Issuer"] = "OrderPulse",
-                ["Jwt:Audience"] = "OrderPulse.Clients",
-                ["Jwt:SecretKey"] = "testcontainers-jwt-signing-key-with-over-32-bytes!",
-                ["Security:BcryptWorkFactor"] = "4",
-                ["Security:InternalApiSecret"] = TestInternalSecret,
-                ["Database:AutoMigrate"] = "true",
-                ["Database:SeedDemoCatalog"] = "false",
-                ["Fulfillment:EmbeddedConsumer"] = "true",
-                ["Fulfillment:StepDelayMs"] = "0",
-                ["Fulfillment:InternalApiBaseUrl"] = BaseUrl,
-                ["Webhooks:TargetUrl"] = WebhookMock.TargetUrl,
-                ["Webhooks:SigningSecret"] = Settings.WebhookSigningSecret,
-                ["Webhooks:MaxRetries"] = "3",
-                ["Webhooks:InitialRetryDelayMs"] = "40",
-                ["BOOTSTRAP_ADMIN_EMAIL"] = Settings.BootstrapAdminEmail,
-                ["BOOTSTRAP_ADMIN_PASSWORD"] = Settings.BootstrapAdminPassword,
-                ["BOOTSTRAP_OPERATOR_EMAIL"] = Settings.BootstrapOperatorEmail,
-                ["BOOTSTRAP_OPERATOR_PASSWORD"] = Settings.BootstrapOperatorPassword
-            };
-
             Masker.RegisterSecret(RabbitPassword);
-            Masker.RegisterSecret("orderpulse_tc_pwd");
-            Masker.RegisterSecret("testcontainers-jwt-signing-key-with-over-32-bytes!");
-
-            var apiContentRoot = LocateApiContentRoot();
-            var webAppOpts = new WebApplicationOptions
+            Masker.RegisterSecret(new NpgsqlConnectionStringBuilder(DbConnectionString).Password);
+            _sharedHttpClient = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
             {
-                Args = Array.Empty<string>(),
-                EnvironmentName = "Testing",
-                ContentRootPath = apiContentRoot,
-                WebRootPath = Path.Combine(apiContentRoot, "wwwroot")
+                BaseAddress = new Uri(BaseUrl),
+                Timeout = TimeSpan.FromSeconds(15)
             };
 
-            _app = OrderPulseAppFactory.CreateApplication(
-                Array.Empty<string>(),
-                builder =>
-                {
-                    builder.Configuration.AddInMemoryCollection(overrides);
-                },
-                webAppOpts);
+            DbVerifier = new OrderDbVerifier(DbConnectionString);
+        }
+        catch
+        {
+            await DisposeAsync();
+            throw;
+        }
+    }
 
-            await OrderPulseAppFactory.InitializeDatabaseAsync(_app);
-            await _app.StartAsync();
+    private void ConfigureExternalEnvironment()
+    {
+        BaseUrl = Settings.ExternalBaseUrl!;
+        GrpcUrl = Settings.ExternalGrpcUrl ?? "http://127.0.0.1:5001";
+        DbConnectionString = Settings.DatabaseConnectionString;
+        RabbitHost = Settings.RabbitMqHost;
+        RabbitPort = Settings.RabbitMqPort;
+        RabbitUser = Settings.RabbitMqUser;
+        RabbitPassword = Settings.RabbitMqPassword;
+    }
+
+    private async Task StartEmbeddedEnvironmentAsync()
+    {
+        var dockerEndpoint = ResolveDockerEndpoint();
+        var pgBuilder = new PostgreSqlBuilder("postgres:16-alpine")
+            .WithDatabase("orderpulse")
+            .WithUsername("orderpulse")
+            .WithPassword("orderpulse_tc_pwd");
+
+        var rmqBuilder = new RabbitMqBuilder("rabbitmq:3.13-management-alpine")
+            .WithUsername("orderpulse")
+            .WithPassword("orderpulse_tc_rmq_pwd");
+
+        if (!string.IsNullOrWhiteSpace(dockerEndpoint))
+        {
+            pgBuilder = pgBuilder.WithDockerEndpoint(dockerEndpoint);
+            rmqBuilder = rmqBuilder.WithDockerEndpoint(dockerEndpoint);
         }
 
-        _sharedHttpClient = new HttpClient
+        _postgresContainer = pgBuilder.Build();
+        _rabbitContainer = rmqBuilder.Build();
+
+        await Task.WhenAll(_postgresContainer.StartAsync(), _rabbitContainer.StartAsync());
+
+        WebhookMock = new WebhookMockServer(Masker);
+
+        var http1Port = ReserveFreeLoopbackPort();
+        var http2Port = ReserveFreeLoopbackPort();
+
+        DbConnectionString = _postgresContainer.GetConnectionString();
+        RabbitHost = _rabbitContainer.Hostname;
+        RabbitPort = _rabbitContainer.GetMappedPublicPort(5672);
+        RabbitUser = "orderpulse";
+        RabbitPassword = "orderpulse_tc_rmq_pwd";
+
+        BaseUrl = $"http://127.0.0.1:{http1Port}";
+        GrpcUrl = $"http://127.0.0.1:{http2Port}";
+
+        var overrides = new Dictionary<string, string?>
         {
-            BaseAddress = new Uri(BaseUrl),
-            Timeout = TimeSpan.FromSeconds(15)
+            ["OrderPulsePorts:BindAnyIp"] = "false",
+            ["OrderPulsePorts:Http1"] = http1Port.ToString(),
+            ["OrderPulsePorts:Http2"] = http2Port.ToString(),
+            ["ConnectionStrings:Postgres"] = DbConnectionString,
+            ["RabbitMq:Host"] = RabbitHost,
+            ["RabbitMq:Port"] = RabbitPort.ToString(),
+            ["RabbitMq:UserName"] = RabbitUser,
+            ["RabbitMq:Password"] = RabbitPassword,
+            ["RabbitMq:VirtualHost"] = "/",
+            ["Jwt:Issuer"] = "OrderPulse",
+            ["Jwt:Audience"] = "OrderPulse.Clients",
+            ["Jwt:SecretKey"] = "testcontainers-jwt-signing-key-with-over-32-bytes!",
+            ["Security:BcryptWorkFactor"] = "4",
+            ["Security:InternalApiSecret"] = TestInternalSecret,
+            ["Database:AutoMigrate"] = "true",
+            ["Database:SeedDemoCatalog"] = "false",
+            ["Fulfillment:EmbeddedConsumer"] = "true",
+            ["Fulfillment:StepDelayMs"] = "0",
+            ["Fulfillment:InternalApiBaseUrl"] = BaseUrl,
+            ["Webhooks:TargetUrl"] = WebhookMock.TargetUrl,
+            ["Webhooks:SigningSecret"] = Settings.WebhookSigningSecret,
+            ["Webhooks:MaxRetries"] = "3",
+            ["Webhooks:InitialRetryDelayMs"] = "40",
+            ["BOOTSTRAP_ADMIN_EMAIL"] = Settings.BootstrapAdminEmail,
+            ["BOOTSTRAP_ADMIN_PASSWORD"] = Settings.BootstrapAdminPassword,
+            ["BOOTSTRAP_OPERATOR_EMAIL"] = Settings.BootstrapOperatorEmail,
+            ["BOOTSTRAP_OPERATOR_PASSWORD"] = Settings.BootstrapOperatorPassword
         };
 
-        DbVerifier = new OrderDbVerifier(DbConnectionString);
+        Masker.RegisterSecret("testcontainers-jwt-signing-key-with-over-32-bytes!");
+
+        var apiContentRoot = LocateApiContentRoot();
+        var webAppOpts = new WebApplicationOptions
+        {
+            Args = Array.Empty<string>(),
+            EnvironmentName = "Testing",
+            ContentRootPath = apiContentRoot,
+            WebRootPath = Path.Combine(apiContentRoot, "wwwroot")
+        };
+
+        _app = OrderPulseAppFactory.CreateApplication(
+            Array.Empty<string>(),
+            builder =>
+            {
+                builder.Configuration.AddInMemoryCollection(overrides);
+            },
+            webAppOpts);
+
+        await OrderPulseAppFactory.InitializeDatabaseAsync(_app);
+        await _app.StartAsync();
     }
 
     public OrderPulseApiClient CreateApiClient()
@@ -222,74 +226,6 @@ public sealed class OrderPulseEnvironmentFixture : IAsyncLifetime
         var profile = await anon.RegisterAsync(creds);
         var tokens = await anon.LoginAsync(new QaLoginRequest(creds.Email, creds.Password));
         return (profile, tokens, anon.WithToken(tokens.AccessToken));
-    }
-
-    public async Task<MigrationReversibilityReport> VerifyMigrationReversibilityOnIsolatedDbAsync()
-    {
-        var scratchDbName = $"orderpulse_mig_{Guid.NewGuid():N}";
-        var adminBuilder = new NpgsqlConnectionStringBuilder(DbConnectionString)
-        {
-            Database = "postgres"
-        };
-
-        await using (var adminConn = new NpgsqlConnection(adminBuilder.ConnectionString))
-        {
-            await adminConn.OpenAsync();
-            await using var createCmd = new NpgsqlCommand($"CREATE DATABASE \"{scratchDbName}\";", adminConn);
-            await createCmd.ExecuteNonQueryAsync();
-        }
-
-        var scratchBuilder = new NpgsqlConnectionStringBuilder(DbConnectionString)
-        {
-            Database = scratchDbName,
-            Pooling = false
-        };
-
-        try
-        {
-            var opts = new DbContextOptionsBuilder<OrderPulseDbContext>()
-                .UseNpgsql(scratchBuilder.ConnectionString)
-                .Options;
-
-            await using var db = new OrderPulseDbContext(opts);
-            var hasPendingChanges = db.Database.HasPendingModelChanges();
-            var migrator = db.GetService<IMigrator>();
-
-            await migrator.MigrateAsync();
-            var tablesUp1 = await CountDomainTablesAsync(scratchBuilder.ConnectionString);
-
-            await migrator.MigrateAsync("0");
-            var tablesDown = await CountDomainTablesAsync(scratchBuilder.ConnectionString);
-
-            await migrator.MigrateAsync();
-            var tablesUp2 = await CountDomainTablesAsync(scratchBuilder.ConnectionString);
-
-            return new MigrationReversibilityReport(tablesUp1, tablesDown, tablesUp2, hasPendingChanges);
-        }
-        finally
-        {
-            await using var adminConn = new NpgsqlConnection(adminBuilder.ConnectionString);
-            await adminConn.OpenAsync();
-            await using var dropCmd = new NpgsqlCommand($"DROP DATABASE IF EXISTS \"{scratchDbName}\" WITH (FORCE);", adminConn);
-            await dropCmd.ExecuteNonQueryAsync();
-        }
-    }
-
-    private static async Task<int> CountDomainTablesAsync(string connectionString)
-    {
-        await using var conn = new NpgsqlConnection(connectionString);
-        await conn.OpenAsync();
-        await using var cmd = new NpgsqlCommand(
-            """
-            SELECT COUNT(*)::int
-            FROM information_schema.tables
-            WHERE table_schema = 'public'
-              AND table_type = 'BASE TABLE'
-              AND table_name <> '__EFMigrationsHistory';
-            """,
-            conn);
-        var result = await cmd.ExecuteScalarAsync();
-        return Convert.ToInt32(result);
     }
 
     private static string? ResolveDockerEndpoint()
@@ -351,24 +287,23 @@ public sealed class OrderPulseEnvironmentFixture : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        // Reverse startup order, including when initialization or StopAsync fails.
+        await using var postgres = _postgresContainer;
+        await using var rabbit = _rabbitContainer;
+        using var webhook = WebhookMock;
+        await using var app = _app;
         _sharedHttpClient?.Dispose();
 
-        if (_app is not null)
+        if (app is not null)
         {
-            await _app.StopAsync();
-            await _app.DisposeAsync();
-        }
-
-        WebhookMock?.Dispose();
-
-        if (_rabbitContainer is not null)
-        {
-            await _rabbitContainer.DisposeAsync();
-        }
-
-        if (_postgresContainer is not null)
-        {
-            await _postgresContainer.DisposeAsync();
+            using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await app.StopAsync(shutdown.Token);
         }
     }
 }

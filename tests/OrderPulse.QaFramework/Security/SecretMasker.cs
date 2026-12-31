@@ -130,25 +130,29 @@ public sealed partial class SecretMasker
             return content ?? string.Empty;
         }
 
+        var masked = MaskBody(content);
+        return masked is JsonValue value
+            ? value.GetValue<string>()
+            : masked.ToJsonString(IndentedJsonOptions);
+    }
+
+    internal JsonNode MaskBody(string content)
+    {
         var trimmed = content.TrimStart();
-        if (trimmed.StartsWith('{') || trimmed.StartsWith('['))
+        if (!trimmed.StartsWith('{') && !trimmed.StartsWith('['))
         {
-            try
-            {
-                var node = JsonNode.Parse(content);
-                if (node is not null)
-                {
-                    var maskedNode = MaskJsonNode(node);
-                    return maskedNode?.ToJsonString(IndentedJsonOptions) ?? string.Empty;
-                }
-            }
-            catch (JsonException)
-            {
-                // Fall back to regex text masking for malformed JSON payloads.
-            }
+            return JsonValue.Create(MaskText(content));
         }
 
-        return MaskText(content);
+        try
+        {
+            return MaskJsonNode(JsonNode.Parse(content))!;
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException)
+        {
+            // Malformed JSON or duplicate keys cannot be redacted reliably.
+            return JsonValue.Create(MaskPlaceholder);
+        }
     }
 
     public JsonNode? MaskJsonNode(JsonNode? node)

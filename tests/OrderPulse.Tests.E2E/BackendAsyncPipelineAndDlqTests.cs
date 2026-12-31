@@ -7,7 +7,7 @@ using Xunit;
 
 namespace OrderPulse.Tests.E2E;
 
-[Collection(OrderPulseIntegrationCollection.Name)]
+[Collection(OrderPulseEnvironmentFixture.CollectionName)]
 public sealed class BackendAsyncPipelineAndDlqTests
 {
     private readonly OrderPulseEnvironmentFixture _env;
