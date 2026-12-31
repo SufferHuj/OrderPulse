@@ -87,7 +87,7 @@ public sealed class OrderDbVerifier
         return row ?? throw new InvalidOperationException($"Product '{productId}' not found in PostgreSQL.");
     }
 
-    public async Task<DbOrderSnapshot> GetOrderSnapshotAsync(Guid orderId)
+    public async Task<DbOrderSnapshot> GetOrderSnapshotAsync(Guid orderId, CancellationToken ct = default)
     {
         await using var conn = new NpgsqlConnection(_connectionString);
         const string orderSql = """
@@ -109,15 +109,15 @@ public sealed class OrderDbVerifier
             WHERE o.id = @OrderId;
             """;
 
-        var head = await conn.QuerySingleOrDefaultAsync(orderSql, new { OrderId = orderId });
+        var head = await conn.QuerySingleOrDefaultAsync(new CommandDefinition(orderSql, new { OrderId = orderId }, cancellationToken: ct));
         if (head is null)
         {
             throw new InvalidOperationException($"Order '{orderId}' not found in PostgreSQL.");
         }
 
-        var reservationStatuses = (await conn.QueryAsync<string>(
+        var reservationStatuses = (await conn.QueryAsync<string>(new CommandDefinition(
             "SELECT status FROM inventory_reservations WHERE order_id = @OrderId ORDER BY product_id ASC;",
-            new { OrderId = orderId })).ToList();
+            new { OrderId = orderId }, cancellationToken: ct))).ToList();
 
         return new DbOrderSnapshot(
             (Guid)head.id,
@@ -173,7 +173,7 @@ public sealed class OrderDbVerifier
             async token =>
             {
                 await using var conn = new NpgsqlConnection(_connectionString);
-                latest = await conn.QueryFirstOrDefaultAsync<DbOutboxSnapshot>(
+                latest = await conn.QueryFirstOrDefaultAsync<DbOutboxSnapshot>(new CommandDefinition(
                     """
                     SELECT
                         id AS Id,
@@ -189,7 +189,7 @@ public sealed class OrderDbVerifier
                     ORDER BY created_at DESC
                     LIMIT 1;
                     """,
-                    new { AggregateId = aggregateId, EventType = eventType });
+                    new { AggregateId = aggregateId, EventType = eventType }, cancellationToken: token));
 
                 return (latest?.PublishedAt is not null, latest);
             },
@@ -206,12 +206,12 @@ public sealed class OrderDbVerifier
         CancellationToken ct = default)
     {
         return BoundedPoller.WaitUntilAsync(
-            async _ =>
+            async token =>
             {
                 await using var conn = new NpgsqlConnection(_connectionString);
-                return await conn.ExecuteScalarAsync<bool>(
+                return await conn.ExecuteScalarAsync<bool>(new CommandDefinition(
                     "SELECT EXISTS (SELECT 1 FROM processed_messages WHERE message_id = @Mid AND consumer_name = @Consumer);",
-                    new { Mid = messageId, Consumer = consumerName });
+                    new { Mid = messageId, Consumer = consumerName }, cancellationToken: token));
             },
             timeout,
             TimeSpan.FromMilliseconds(25),
@@ -227,9 +227,9 @@ public sealed class OrderDbVerifier
     {
         string? lastStatus = null;
         return await BoundedPoller.WaitForAsync(
-            async _ =>
+            async token =>
             {
-                var snap = await GetOrderSnapshotAsync(orderId);
+                var snap = await GetOrderSnapshotAsync(orderId, token);
                 lastStatus = snap.Status;
                 return (string.Equals(snap.Status, expectedStatus, StringComparison.Ordinal), snap);
             },

@@ -7,7 +7,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-orderpulse}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-orderpulse_local_dev_pwd}
     ports:
-      - "${POSTGRES_PORT:-5438}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5438}:5432"
     volumes:
       - orderpulse_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -24,8 +24,8 @@ services:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-orderpulse}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-orderpulse_local_rmq_pwd}
     ports:
-      - "${RABBITMQ_AMQP_PORT:-5672}:5672"
-      - "${RABBITMQ_MGMT_PORT:-15672}:15672"
+      - "127.0.0.1:${RABBITMQ_AMQP_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBITMQ_MGMT_PORT:-15672}:15672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 5s
@@ -63,8 +63,8 @@ services:
       BOOTSTRAP_OPERATOR_EMAIL: ${BOOTSTRAP_OPERATOR_EMAIL:-operator@orderpulse.local}
       BOOTSTRAP_OPERATOR_PASSWORD: ${BOOTSTRAP_OPERATOR_PASSWORD:-OperatorLocal!2026#Secure}
     ports:
-      - "5000:5000"
-      - "5001:5001"
+      - "127.0.0.1:5000:5000"
+      - "127.0.0.1:5001:5001"
     depends_on:
       postgres:
         condition: service_healthy

@@ -6,7 +6,7 @@ using Xunit;
 
 namespace OrderPulse.Tests.Api;
 
-[Collection(OrderPulseIntegrationCollection.Name)]
+[Collection(OrderPulseEnvironmentFixture.CollectionName)]
 public sealed class AuthAndRbacApiTests
 {
     private readonly OrderPulseEnvironmentFixture _env;

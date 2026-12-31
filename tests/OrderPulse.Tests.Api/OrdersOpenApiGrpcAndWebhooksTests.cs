@@ -9,7 +9,7 @@ using Xunit;
 
 namespace OrderPulse.Tests.Api;
 
-[Collection(OrderPulseIntegrationCollection.Name)]
+[Collection(OrderPulseEnvironmentFixture.CollectionName)]
 public sealed class OrdersOpenApiGrpcAndWebhooksTests
 {
     private readonly OrderPulseEnvironmentFixture _env;

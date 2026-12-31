@@ -316,6 +316,47 @@ public sealed class ResilientHttpRequesterAndClientTests : IDisposable
         ex.Which.InnerException.Should().BeNull("raw unmasked inner exceptions must not leak into xUnit/Allure traces");
     }
 
+    [Fact]
+    public async Task RequestFactory_IsCalledOncePerAttempt()
+    {
+        var requests = 0;
+        using var handler = new DelegateHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+        using var httpClient = new HttpClient(handler);
+        var requester = new ResilientHttpRequester(httpClient, _masker);
+
+        await requester.SendAsync(() =>
+        {
+            requests++;
+            return new HttpRequestMessage(HttpMethod.Get, "http://stub.local/orders");
+        });
+
+        requests.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Retry_RejectsChangedIdempotencyKeyBeforeSending()
+    {
+        var sent = 0;
+        using var handler = new DelegateHttpMessageHandler((_, _) =>
+        {
+            sent++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        });
+        using var httpClient = new HttpClient(handler);
+        var requester = new ResilientHttpRequester(httpClient, _masker, maxRetries: 1, initialBackoffMs: 10);
+
+        var send = () => requester.SendAsync(() =>
+        {
+            var request = new HttpRequestMessage(HttpMethod.Post, "http://stub.local/orders");
+            request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
+            return request;
+        });
+
+        await send.Should().ThrowAsync<InvalidOperationException>();
+        sent.Should().Be(1);
+    }
+
     public void Dispose()
     {
         _server.Stop();

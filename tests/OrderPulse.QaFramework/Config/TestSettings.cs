@@ -4,7 +4,7 @@ public sealed record TestSettings
 {
     public string? ExternalBaseUrl { get; init; }
     public string? ExternalGrpcUrl { get; init; }
-    public string? DatabaseConnectionString { get; init; }
+    public string DatabaseConnectionString { get; init; } = LocalDatabase(5438);
     public string RabbitMqHost { get; init; } = "127.0.0.1";
     public int RabbitMqPort { get; init; } = 5672;
     public string RabbitMqUser { get; init; } = "orderpulse";
@@ -23,15 +23,17 @@ public sealed record TestSettings
     public static TestSettings FromEnvironment(Func<string, string?>? envReader = null)
     {
         var get = envReader ?? Environment.GetEnvironmentVariable;
+        var defaults = new TestSettings();
 
         var seedRaw = get("TEST_SEED");
         var seed = int.TryParse(seedRaw, out var parsedSeed)
             ? parsedSeed
-            : (long.TryParse(seedRaw, out var longSeed) ? unchecked((int)(longSeed ^ (longSeed >> 32))) : 20261226);
+            : (long.TryParse(seedRaw, out var longSeed) ? unchecked((int)(longSeed ^ (longSeed >> 32))) : defaults.GlobalSeed);
 
-        var rmqPort = int.TryParse(get("TEST_RABBITMQ_PORT") ?? get("RABBITMQ_AMQP_PORT"), out var parsedPort)
-            ? parsedPort
-            : 5672;
+        var rabbitPort = NullIfBlank(get("TEST_RABBITMQ_PORT")) ?? NullIfBlank(get("RABBITMQ_AMQP_PORT"));
+        var pgPort = NullIfBlank(get("POSTGRES_PORT"));
+        var dbConnection = NullIfBlank(get("TEST_DB_CONNECTION"))
+            ?? (pgPort is null ? defaults.DatabaseConnectionString : LocalDatabase(ReadPort(pgPort, "PostgreSQL")));
 
         var headedRaw = get("PW_HEADED");
         var headed = string.Equals(headedRaw, "1", StringComparison.OrdinalIgnoreCase) ||
@@ -39,26 +41,52 @@ public sealed record TestSettings
 
         var tracesDir = get("PLAYWRIGHT_TRACES_DIR");
 
-        return new TestSettings
+        return defaults with
         {
-            ExternalBaseUrl = NullIfBlank(get("TEST_BASE_URL")),
-            ExternalGrpcUrl = NullIfBlank(get("TEST_GRPC_URL")),
-            DatabaseConnectionString = NullIfBlank(get("TEST_DB_CONNECTION")),
-            RabbitMqHost = NullIfBlank(get("TEST_RABBITMQ_HOST")) ?? "127.0.0.1",
-            RabbitMqPort = rmqPort,
-            RabbitMqUser = NullIfBlank(get("TEST_RABBITMQ_USER") ?? get("RABBITMQ_USER")) ?? "orderpulse",
-            RabbitMqPassword = NullIfBlank(get("TEST_RABBITMQ_PASSWORD") ?? get("RABBITMQ_PASSWORD")) ?? "orderpulse_local_rmq_pwd",
-            WebhookSigningSecret = NullIfBlank(get("TEST_WEBHOOK_SECRET") ?? get("WEBHOOKS__SIGNINGSECRET")) ?? "test-webhook-signing-secret-2026!",
-            BootstrapAdminEmail = NullIfBlank(get("BOOTSTRAP_ADMIN_EMAIL")) ?? "admin@orderpulse.local",
-            BootstrapAdminPassword = NullIfBlank(get("BOOTSTRAP_ADMIN_PASSWORD")) ?? "AdminLocal!2026#Secure",
-            BootstrapOperatorEmail = NullIfBlank(get("BOOTSTRAP_OPERATOR_EMAIL")) ?? "operator@orderpulse.local",
-            BootstrapOperatorPassword = NullIfBlank(get("BOOTSTRAP_OPERATOR_PASSWORD")) ?? "OperatorLocal!2026#Secure",
+            ExternalBaseUrl = ReadEndpoint("TEST_BASE_URL", get("TEST_BASE_URL")),
+            ExternalGrpcUrl = ReadEndpoint("TEST_GRPC_URL", get("TEST_GRPC_URL")),
+            DatabaseConnectionString = dbConnection,
+            RabbitMqHost = NullIfBlank(get("TEST_RABBITMQ_HOST")) ?? defaults.RabbitMqHost,
+            RabbitMqPort = rabbitPort is null ? defaults.RabbitMqPort : ReadPort(rabbitPort, "RabbitMQ"),
+            RabbitMqUser = NullIfBlank(get("TEST_RABBITMQ_USER")) ?? NullIfBlank(get("RABBITMQ_USER")) ?? defaults.RabbitMqUser,
+            RabbitMqPassword = NullIfBlank(get("TEST_RABBITMQ_PASSWORD")) ?? NullIfBlank(get("RABBITMQ_PASSWORD")) ?? defaults.RabbitMqPassword,
+            WebhookSigningSecret = NullIfBlank(get("TEST_WEBHOOK_SECRET")) ?? NullIfBlank(get("WEBHOOKS__SIGNINGSECRET")) ?? defaults.WebhookSigningSecret,
+            BootstrapAdminEmail = NullIfBlank(get("BOOTSTRAP_ADMIN_EMAIL")) ?? defaults.BootstrapAdminEmail,
+            BootstrapAdminPassword = NullIfBlank(get("BOOTSTRAP_ADMIN_PASSWORD")) ?? defaults.BootstrapAdminPassword,
+            BootstrapOperatorEmail = NullIfBlank(get("BOOTSTRAP_OPERATOR_EMAIL")) ?? defaults.BootstrapOperatorEmail,
+            BootstrapOperatorPassword = NullIfBlank(get("BOOTSTRAP_OPERATOR_PASSWORD")) ?? defaults.BootstrapOperatorPassword,
             GlobalSeed = seed,
             PlaywrightHeaded = headed,
             PlaywrightTracesDirectory = string.IsNullOrWhiteSpace(tracesDir)
-                ? Path.GetFullPath("playwright-traces")
+                ? defaults.PlaywrightTracesDirectory
                 : Path.GetFullPath(tracesDir)
         };
+    }
+
+    private static string LocalDatabase(int port) =>
+        $"Host=127.0.0.1;Port={port};Database=orderpulse;Username=orderpulse;Password=orderpulse_local_dev_pwd";
+
+    private static int ReadPort(string value, string service) =>
+        int.TryParse(value, out var port) && port is >= 1 and <= 65535
+            ? port
+            : throw new ArgumentException($"{service} port must be an integer between 1 and 65535.");
+
+    private static string? ReadEndpoint(string name, string? value)
+    {
+        var endpoint = NullIfBlank(value);
+        if (endpoint is null)
+        {
+            return null;
+        }
+
+        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) ||
+            uri.Scheme is not ("http" or "https") || uri.Host.Length == 0 ||
+            uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0)
+        {
+            throw new ArgumentException($"{name} must be an HTTP(S) URL without credentials, query or fragment.");
+        }
+
+        return endpoint.TrimEnd('/');
     }
 
     private static string? NullIfBlank(string? value) =>

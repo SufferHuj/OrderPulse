@@ -12,6 +12,7 @@ public sealed class ArchitectureIsolationTests
     [InlineData("tests/OrderPulse.QaFramework/OrderPulse.QaFramework.csproj")]
     [InlineData("tests/OrderPulse.Tests.Unit/OrderPulse.Tests.Unit.csproj")]
     [InlineData("tests/OrderPulse.Tests.Api/OrderPulse.Tests.Api.csproj")]
+    [InlineData("tests/OrderPulse.Tests.Database/OrderPulse.Tests.Database.csproj")]
     [InlineData("tests/OrderPulse.Tests.Concurrency/OrderPulse.Tests.Concurrency.csproj")]
     [InlineData("tests/OrderPulse.Tests.E2E/OrderPulse.Tests.E2E.csproj")]
     [InlineData("tests/OrderPulse.LoadTests/OrderPulse.LoadTests.csproj")]
@@ -23,11 +24,27 @@ public sealed class ArchitectureIsolationTests
         var doc = XDocument.Load(fullPath);
         var projectRefs = doc.Descendants("ProjectReference")
             .Select(e => ((string?)e.Attribute("Include") ?? string.Empty).Replace('\\', '/'))
+            .Select(path => Path.GetFullPath(path, Path.GetDirectoryName(fullPath)!))
             .ToList();
 
         projectRefs.Should().NotContain(
-            r => r.Contains("src/OrderPulse.", StringComparison.OrdinalIgnoreCase),
+            r => r.StartsWith(Path.Combine(RepoRoot, "src") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase),
             $"'{relativeCsprojPath}' must remain strictly isolated from SUT source assemblies");
+    }
+
+    [Fact]
+    public void TestHarness_KeepsApplicationAssembliesOutOfTestCompilation()
+    {
+        var project = XDocument.Load(Path.Combine(RepoRoot, "tests", "OrderPulse.TestHarness", "OrderPulse.TestHarness.csproj"));
+        var appReferences = project.Descendants("ProjectReference")
+            .Where(r => ((string?)r.Attribute("Include"))?.Replace('\\', '/').Contains("/src/", StringComparison.OrdinalIgnoreCase) == true)
+            .ToList();
+
+        appReferences.Should().NotBeEmpty();
+        foreach (var reference in appReferences)
+        {
+            ((string?)reference.Attribute("PrivateAssets") ?? string.Empty).Split(';').Should().Contain("compile");
+        }
     }
 
     [Fact]

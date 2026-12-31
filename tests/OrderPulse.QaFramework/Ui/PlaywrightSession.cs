@@ -36,8 +36,16 @@ public sealed class PlaywrightSession : IAsyncDisposable
         string testName)
     {
         var session = new PlaywrightSession(settings, masker, testName);
-        await session.InitializeAsync(baseUrl);
-        return session;
+        try
+        {
+            await session.InitializeAsync(baseUrl);
+            return session;
+        }
+        catch
+        {
+            await session.DisposeAsync();
+            throw;
+        }
     }
 
     public static async Task RunAsync(
@@ -85,16 +93,20 @@ public sealed class PlaywrightSession : IAsyncDisposable
         Page = await _context.NewPageAsync();
         Page.Console += (_, msg) =>
         {
-            _maskedConsoleLines.Enqueue($"[{msg.Type}] {_masker.MaskText(msg.Text)}");
+            _maskedConsoleLines.Enqueue($"[{msg.Type}] {_masker.MaskJsonOrText(msg.Text)}");
         };
         Page.PageError += (_, err) =>
         {
-            _maskedConsoleLines.Enqueue($"[pageerror] {_masker.MaskText(err)}");
+            _maskedConsoleLines.Enqueue($"[pageerror] {_masker.MaskJsonOrText(err)}");
         };
     }
 
     public async ValueTask DisposeAsync()
     {
+        // Dispose in reverse order even if closing a context or browser fails.
+        using var playwright = _playwright;
+        await using var browser = _browser;
+        await using var context = _context;
         if (_context is not null)
         {
             if (_failed)
@@ -103,7 +115,11 @@ public sealed class PlaywrightSession : IAsyncDisposable
                 {
                     if (Page is not null)
                     {
-                        var screenshot = await Page.ScreenshotAsync(new PageScreenshotOptions { FullPage = true });
+                        var screenshot = await Page.ScreenshotAsync(new PageScreenshotOptions
+                        {
+                            FullPage = true,
+                            Mask = [Page.Locator("input[type=password], input[autocomplete=current-password], input[autocomplete=new-password]")]
+                        });
                         AllureSafe.AddBinaryAttachment("failure-screenshot", "image/png", screenshot, ".png");
                     }
                 }
@@ -147,16 +163,7 @@ public sealed class PlaywrightSession : IAsyncDisposable
                     // Ignore trace stop failure.
                 }
             }
-
-            await _context.CloseAsync();
         }
-
-        if (_browser is not null)
-        {
-            await _browser.CloseAsync();
-        }
-
-        _playwright?.Dispose();
     }
 
     private static string SanitizeFileName(string name)

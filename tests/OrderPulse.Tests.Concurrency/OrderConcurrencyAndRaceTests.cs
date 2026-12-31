@@ -7,7 +7,7 @@ using Xunit;
 
 namespace OrderPulse.Tests.Concurrency;
 
-[Collection(OrderPulseIntegrationCollection.Name)]
+[Collection(OrderPulseEnvironmentFixture.CollectionName)]
 public sealed class OrderConcurrencyAndRaceTests
 {
     private readonly OrderPulseEnvironmentFixture _env;

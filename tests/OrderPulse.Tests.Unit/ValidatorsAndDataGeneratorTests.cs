@@ -132,4 +132,60 @@ public sealed class ValidatorsAndDataGeneratorTests
 
         await timeoutAct.Should().ThrowAsync<TimeoutException>().WithMessage("custom timeout diagnostic");
     }
+
+    [Fact]
+    public void DatabaseSettings_UseComposePortUnlessOverridden()
+    {
+        var env = new Dictionary<string, string>();
+        TestSettings Load() => TestSettings.FromEnvironment(k => env.GetValueOrDefault(k));
+
+        Load().DatabaseConnectionString.Should().Contain("Port=5438;");
+        env["POSTGRES_PORT"] = "5439";
+        Load().DatabaseConnectionString.Should().Contain("Port=5439;");
+        env["TEST_DB_CONNECTION"] = "Host=db;Port=5450;";
+        Load().DatabaseConnectionString.Should().Be(env["TEST_DB_CONNECTION"]);
+    }
+
+    [Theory]
+    [InlineData("POSTGRES_PORT", "-1")]
+    [InlineData("TEST_BASE_URL", "https://user:private-value@host")]
+    [InlineData("TEST_GRPC_URL", "http://host?token=private-value")]
+    [InlineData("TEST_RABBITMQ_PORT", "65536")]
+    [InlineData("TEST_RABBITMQ_PORT", "not-a-port")]
+    public void InvalidEndpointsFailBeforeStartingTheEnvironment(string name, string value)
+    {
+        var load = () => TestSettings.FromEnvironment(key => key == name ? value : null);
+        load.Should().Throw<ArgumentException>().Which.Message.Should().NotContain(value);
+    }
+
+    [Fact]
+    public async Task PollingDeadline_CancelsAnActiveProbe()
+    {
+        var wait = () => BoundedPoller.WaitUntilAsync(
+            async token =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), token);
+                return true;
+            },
+            TimeSpan.FromMilliseconds(50),
+            TimeSpan.FromMilliseconds(10),
+            () => "probe timed out");
+
+        await wait.Should().ThrowAsync<TimeoutException>().WithMessage("probe timed out");
+    }
+
+    [Fact]
+    public async Task Polling_RespectsCallerCancellationBeforeFirstProbe()
+    {
+        using var source = new CancellationTokenSource();
+        source.Cancel();
+        var wait = () => BoundedPoller.WaitUntilAsync(
+            _ => Task.FromResult(true),
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromMilliseconds(10),
+            () => "unexpected timeout",
+            source.Token);
+
+        await wait.Should().ThrowAsync<OperationCanceledException>();
+    }
 }

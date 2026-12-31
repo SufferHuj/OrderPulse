@@ -3,7 +3,7 @@ using Xunit;
 
 namespace OrderPulse.Tests.Database;
 
-[CollectionDefinition(OrderPulseIntegrationCollection.Name)]
+[CollectionDefinition(OrderPulseEnvironmentFixture.CollectionName)]
 public sealed class DatabaseIntegrationCollection : ICollectionFixture<OrderPulseEnvironmentFixture>
 {
 }

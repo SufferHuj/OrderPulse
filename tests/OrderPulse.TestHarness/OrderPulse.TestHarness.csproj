@@ -4,7 +4,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\OrderPulse.Api\OrderPulse.Api.csproj" />
+    <ProjectReference Include="..\..\src\OrderPulse.Api\OrderPulse.Api.csproj" PrivateAssets="compile" />
     <ProjectReference Include="..\OrderPulse.QaFramework\OrderPulse.QaFramework.csproj" />
   </ItemGroup>
 

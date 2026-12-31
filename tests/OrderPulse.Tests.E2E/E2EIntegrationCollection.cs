@@ -3,7 +3,7 @@ using Xunit;
 
 namespace OrderPulse.Tests.E2E;
 
-[CollectionDefinition(OrderPulseIntegrationCollection.Name)]
+[CollectionDefinition(OrderPulseEnvironmentFixture.CollectionName)]
 public sealed class E2EIntegrationCollection : ICollectionFixture<OrderPulseEnvironmentFixture>
 {
 }
